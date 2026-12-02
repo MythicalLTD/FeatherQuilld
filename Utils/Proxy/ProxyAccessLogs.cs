@@ -137,7 +137,7 @@ public static class ProxyAccessLogs
         CorazaFiles.RotateAuditLog(rootDirectory);
     }
 
-    public static void RotateSpace(string rootDirectory, WebSpace space, string? domain = null)
+    public static void RotateSpace(string rootDirectory, WebSpace space, string? domain = null, DateTimeOffset? now = null)
     {
         EnsureDir(rootDirectory, space.Uuid);
         var hosts = string.IsNullOrWhiteSpace(domain)
@@ -149,7 +149,7 @@ public static class ProxyAccessLogs
         // Take the firewall dashboard's numbers out of the logs before they are emptied.
         try
         {
-            WafStats.Absorb(rootDirectory, space);
+            WafStats.Absorb(rootDirectory, space, now);
         }
         catch
         {
