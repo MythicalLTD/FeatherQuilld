@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Linq;
 using FeatherQuilld.Utils.Config.System;
 using FeatherQuilld.Utils.Proxy;
@@ -1123,22 +1124,25 @@ public class ReverseProxyManagerTests
         Directory.CreateDirectory(dir);
         try
         {
+            var day1 = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-3));
+            var day2 = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-2));
+            string Stamp(DateOnly day) =>
+                day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc).ToString("dd/MMM/yyyy:HH:mm:ss", CultureInfo.InvariantCulture);
+            var line1 = $"1.2.3.4 - - [{Stamp(day1)} +0000] \"GET / HTTP/1.1\" 200 100";
+            var line2 = $"1.2.3.4 - - [{Stamp(day2)} +0000] \"GET / HTTP/1.1\" 404 50";
+
             File.WriteAllText(
                 ProxyAccessLogs.AccessLogPath(root, uuid, "app.example.com"),
-                """
-                1.2.3.4 - - [29/Aug/2026:00:00:00 +0000] "GET / HTTP/1.1" 200 100
-                1.2.3.4 - - [30/Aug/2026:00:00:00 +0000] "GET / HTTP/1.1" 404 50
-                """);
+                line1 + "\n" + line2 + "\n");
 
-            Assert.Equal(new DateOnly(2026, 8, 29), ProxyAccessLogs.ExtractDate(
-                "1.2.3.4 - - [29/Aug/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 100"));
+            Assert.Equal(day1, ProxyAccessLogs.ExtractDate(line1));
 
             var space = new WebSpace { Uuid = uuid, Domains = ["app.example.com"] };
             var result = ProxyAccessLogs.Read(root, space, "app.example.com", 50, days: 90);
             var json = System.Text.Json.JsonSerializer.Serialize(result);
-            Assert.Contains("2026-08-29", json);
-            Assert.Contains("2026-08-30", json);
-            Assert.True(File.Exists(ProxyAccessLogs.SummaryPath(root, uuid, "app.example.com", new DateOnly(2026, 8, 29))));
+            Assert.Contains(day1.ToString("yyyy-MM-dd"), json);
+            Assert.Contains(day2.ToString("yyyy-MM-dd"), json);
+            Assert.True(File.Exists(ProxyAccessLogs.SummaryPath(root, uuid, "app.example.com", day1)));
         }
         finally
         {

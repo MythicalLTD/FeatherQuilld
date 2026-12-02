@@ -247,7 +247,7 @@ public class WafStatsTests : IDisposable
         Assert.Equal(3, Requests(Run(_root, Space())));
 
         // the retention service empties the log: nothing is lost or counted again
-        ProxyAccessLogs.RotateSpace(_root, Space());
+        ProxyAccessLogs.RotateSpace(_root, Space(), now: Now);
         Assert.Empty(File.ReadAllText(ProxyAccessLogs.AccessLogPath(_root, Uuid, "app.example.com")));
         Assert.Equal(3, Requests(Run(_root, Space())));
 
