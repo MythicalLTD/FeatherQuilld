@@ -104,6 +104,51 @@ public class ProxyConfig
     /// </summary>
     [YamlMember(Alias = "backend_bind_host")]
     public string BackendBindHost { get; set; } = "127.0.0.1";
+
+    /// <summary>Node limits for the per-WebSpace WebP/AVIF image layer (sites opt in from the panel).</summary>
+    [YamlMember(Alias = "image_optimizer")]
+    public ImageOptimizerConfig ImageOptimizer { get; set; } = new();
+}
+
+public class ImageOptimizerConfig
+{
+    /// <summary>Master switch: false keeps the image layer off for every WebSpace on this node.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Loopback port the proxy forwards eligible image requests to (bound on <c>backend_bind_host</c>).</summary>
+    public int Port { get; set; } = 8995;
+
+    /// <summary>Converted image cache. Empty = <c>{root_directory}/image-cache</c>.</summary>
+    [YamlMember(Alias = "cache_directory")]
+    public string CacheDirectory { get; set; } = "";
+
+    /// <summary>Simultaneous conversions on the node. 0 = half the CPU cores (at least 1).</summary>
+    [YamlMember(Alias = "max_concurrency")]
+    public int MaxConcurrency { get; set; }
+
+    /// <summary>Hard ceiling for source images; the per-site value can only be lower.</summary>
+    [YamlMember(Alias = "max_source_mb")]
+    public int MaxSourceMb { get; set; } = 25;
+
+    /// <summary>Images with more pixels than this (width × height) are never decoded.</summary>
+    [YamlMember(Alias = "max_pixels")]
+    public long MaxPixels { get; set; } = 40_000_000;
+
+    /// <summary>A single conversion is aborted after this many seconds and the original is served.</summary>
+    [YamlMember(Alias = "timeout_seconds")]
+    public int TimeoutSeconds { get; set; } = 15;
+
+    /// <summary>New conversions per WebSpace per minute; past this the original is served.</summary>
+    [YamlMember(Alias = "conversions_per_minute")]
+    public int ConversionsPerMinute { get; set; } = 120;
+
+    /// <summary>Hard ceiling for one site's cache; the per-site value can only be lower.</summary>
+    [YamlMember(Alias = "max_cache_mb_per_site")]
+    public int MaxCacheMbPerSite { get; set; } = 4096;
+
+    /// <summary>Stop writing new cache files when the cache disk has less free space than this.</summary>
+    [YamlMember(Alias = "min_free_disk_mb")]
+    public int MinFreeDiskMb { get; set; } = 1024;
 }
 
 public class DnsConfig

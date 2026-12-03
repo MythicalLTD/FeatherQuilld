@@ -1,0 +1,101 @@
+# Image optimization (WebP/AVIF) and static cache headers
+
+Per-WebSpace delivery settings for the reverse proxy. Everything is **off by default**, so existing sites are served
+exactly as before until the panel turns a feature on.
+
+## Features
+
+| Feature | What it does |
+| --- | --- |
+| Image optimization | Converts JPEG/PNG to WebP or AVIF on the fly when the browser's `Accept` header lists them, optionally resizes (`?w=`), and keeps the result in an on-disk cache. |
+| Static cache headers | Adds `Cache-Control` for CSS/JS/fonts/media and images, `immutable` for hashed file names (and `/_next/static/`), optional `no-cache` for HTML. An existing `Cache-Control` from the site's app is never overwritten. |
+
+Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (status `supported: false`).
+
+## How it works
+
+- Quilld runs a small loopback listener (`system.proxy.image_optimizer.port`, default `8995`). The generated proxy config
+  sends only `GET`/`HEAD` requests for `.jpg`/`.jpeg`/`.png` whose `Accept` lists `image/avif` or `image/webp` to it, and
+  only for sites that enabled images.
+- Static WebSpaces are read from disk. App WebSpaces (PHP, containers, ...) are fetched from the site's own backend, so
+  `.htaccess`, authentication and rewrites still apply. Only `200` responses that are shared-cacheable are converted;
+  `private`, `no-store`, `Set-Cookie` or `Vary: Cookie` responses are passed through unchanged.
+- Each proxy -> optimizer request carries a per-site token (HMAC of a node secret and the WebSpace uuid), so one site can
+  never ask for another site's files.
+- If the optimizer is unavailable, the request falls back to the site's own backend (app sites) or to the file on disk
+  (static sites), so images are still served.
+
+## Cache
+
+- Keyed by source path, modification time and size (or upstream validator), output format, width and quality, so a changed
+  source produces a new variant automatically.
+- `?w=` is snapped to a fixed ladder (320, 480, 640, 768, 1024, 1280, 1536, 1920, 2560, 3840).
+- Per-site byte quota with least-recently-used eviction, time-to-live by last use, and no writes when free disk space is
+  below `min_free_disk_mb`.
+
+## Resource limits
+
+- Only real JPEG/PNG bytes are decoded (sniffed before decoding); animated PNG is skipped.
+- The pixel count is read from the image header and checked against `max_pixels` before any pixels are decoded.
+- libvips runs with untrusted loaders blocked and its operation cache off.
+- Each conversion has a timeout; a node-wide concurrency limit; identical concurrent requests share one job; each site has a
+  conversions-per-minute limit. When a limit is hit the original image is served.
+
+## Node configuration (`config.yml`)
+
+```yaml
+system:
+  proxy:
+    image_optimizer:
+      enabled: true
+      port: 8995
+      cache_directory: ""          # default: <root>/image-cache
+      max_concurrency: 0           # 0 = half the CPU cores
+      max_source_mb: 25
+      max_pixels: 40000000
+      timeout_seconds: 15
+      conversions_per_minute: 120
+      max_cache_mb_per_site: 4096
+      min_free_disk_mb: 1024
+```
+
+## Per-WebSpace settings (from the panel, `performance_settings`)
+
+```json
+{
+  "images": {
+    "enabled": false,
+    "webp": true,
+    "avif": false,
+    "webp_quality": 80,
+    "avif_quality": 55,
+    "max_width": 2560,
+    "resize": true,
+    "max_source_mb": 15,
+    "cache_max_mb": 512,
+    "cache_ttl_days": 30
+  },
+  "static_cache": {
+    "enabled": false,
+    "assets_ttl": 604800,
+    "images_ttl": 2592000,
+    "immutable_hashed": true,
+    "html_no_cache": false
+  }
+}
+```
+
+Values are re-validated and clamped on the node.
+
+## API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/webspaces/{uuid}/image-cache` | Status: provider support, listener, encoder, cache size and counters (hits, conversions, bytes saved). |
+| `POST /api/webspaces/{uuid}/image-cache/purge` | Body `{}` purges the whole site cache; `{"paths": ["/img/a.jpg"]}` purges listed paths (max 500). |
+
+## HTTP/3
+
+Caddy serves HTTP/3 automatically on HTTPS sites, no extra configuration is needed. nginx and Traefik would need
+host-level listener and UDP setup outside what Quilld manages, so Quilld does not change anything for them; the status
+endpoint reports `http3: "automatic"` (Caddy) or `"unsupported"`.

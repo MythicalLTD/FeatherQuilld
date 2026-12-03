@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using FeatherQuilld.Plugins.Events;
 using FeatherQuilld.Utils.Config.System;
 using FeatherQuilld.Utils.Mail;
+using FeatherQuilld.Utils.Proxy.ImageOptimizer;
 using FeatherQuilld.Utils.WebSpaces;
 using AppConfig = FeatherQuilld.Utils.Config.Config;
 using AppLogger = FeatherQuilld.Utils.Logger.Logger;
@@ -20,14 +21,21 @@ public sealed class ReverseProxyManager
     private readonly AppLogger? _logger;
     private readonly NginxAcmeService? _acme;
     private readonly IEventBus _events;
+    private readonly ImageOptimizerService? _images;
     private readonly object _gate = new();
 
     /// <summary>Whether the Roundcube container runs. A seam so tests need no Docker.</summary>
     internal Func<bool> WebmailRunning { get; set; }
 
-    public ReverseProxyManager(AppConfig config, AppLogger? logger = null, NginxAcmeService? acme = null, IEventBus? events = null)
+    public ReverseProxyManager(
+        AppConfig config,
+        AppLogger? logger = null,
+        NginxAcmeService? acme = null,
+        IEventBus? events = null,
+        ImageOptimizerService? images = null)
     {
         _config = config;
+        _images = images;
         _logger = logger;
         _acme = acme;
         _events = events.OrNoOp();
@@ -86,6 +94,16 @@ public sealed class ReverseProxyManager
         {
             var list = spaces.ToList();
             var provider = NormalizedProvider;
+
+            // Before the config is built: images are only routed to the optimizer once it is really listening.
+            try
+            {
+                _images?.Sync(list);
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warning(LoggerTypes.Proxy, $"Image optimizer sync: {ex.Message}");
+            }
 
             if (_acme is not null)
             {
@@ -356,6 +374,17 @@ public sealed class ReverseProxyManager
                     continue;
                 }
 
+                var imagesRouted = ImagesRouted(space);
+                PerformanceProxyDirectives.AppendCaddyHeaders(sb, space, imagesRouted);
+                if (imagesRouted)
+                {
+                    PerformanceProxyDirectives.AppendCaddyImageRoute(sb, space,
+                        BackendHostResolver.ResolveUpstream(_config.System.Proxy), _images!.Port, _images.SiteToken(space.Uuid),
+                        space.BackendPort > 0
+                            ? $"{BackendHostResolver.ResolveUpstream(_config.System.Proxy, space)}:{space.BackendPort}"
+                            : null);
+                }
+
                 if (space.BackendPort > 0)
                 {
                     var upstream = BackendHostResolver.ResolveUpstream(_config.System.Proxy, space);
@@ -405,6 +434,11 @@ public sealed class ReverseProxyManager
 
         var challengeRoot = _acme?.AcmeWwwRoot
                             ?? Path.Combine(_config.System.RootDirectory, "acme", "www");
+
+        spaces = spaces.ToList();
+        PerformanceProxyDirectives.AppendNginxHttpLevel(sb, spaces.Where(s => !s.IsSuspended() && !s.IsBandwidthOverQuota()),
+            ImagesRouted, BackendHostResolver.ResolveUpstream(_config.System.Proxy), _images?.Port ?? 0,
+            s => s.BackendPort > 0 ? $"{BackendHostResolver.ResolveUpstream(_config.System.Proxy, s)}:{s.BackendPort}" : null);
 
         foreach (var space in spaces.OrderBy(s => s.CreatedAt))
         {
@@ -1156,10 +1190,21 @@ public sealed class ReverseProxyManager
             return;
         }
 
+        var imagesRouted = ImagesRouted(space);
+        PerformanceProxyDirectives.AppendNginxServerHeaders(sb, space, imagesRouted);
+        if (imagesRouted)
+        {
+            PerformanceProxyDirectives.AppendNginxImageLocation(sb, space,
+                BackendHostResolver.ResolveUpstream(_config.System.Proxy), _images!.Port, _images.SiteToken(space.Uuid),
+                space.BackendPort > 0);
+        }
+
         if (space.BackendPort > 0)
         {
             var upstream = BackendHostResolver.ResolveUpstream(_config.System.Proxy, space);
             sb.AppendLine("    location / {");
+            if (imagesRouted)
+                PerformanceProxyDirectives.AppendNginxImageDivert(sb, space);
             sb.AppendLine($"        proxy_pass http://{upstream}:{space.BackendPort};");
             sb.AppendLine("        proxy_set_header Host $host;");
             sb.AppendLine("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;");
@@ -1171,9 +1216,22 @@ public sealed class ReverseProxyManager
             var root = ContentRoot(space, route);
             sb.AppendLine($"    root {root};");
             sb.AppendLine("    index index.html;");
-            sb.AppendLine("    location / { try_files $uri $uri/ =404; }");
+            if (imagesRouted)
+            {
+                sb.AppendLine("    location / {");
+                PerformanceProxyDirectives.AppendNginxImageDivert(sb, space, hasBackend: false);
+                sb.AppendLine("        try_files $uri $uri/ =404;");
+                sb.AppendLine("    }");
+            }
+            else
+            {
+                sb.AppendLine("    location / { try_files $uri $uri/ =404; }");
+            }
         }
     }
+
+    private bool ImagesRouted(WebSpace space) =>
+        _images is not null && NormalizedProvider is "caddy" or "nginx" && _images.ShouldRoute(space);
 
     private void TryReload()
     {

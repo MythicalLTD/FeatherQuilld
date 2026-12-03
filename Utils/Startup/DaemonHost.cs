@@ -210,6 +210,8 @@ public sealed class DaemonHost
         builder.Services.AddSingleton<PanelClient>();
         builder.Services.AddSingleton<IPanelClient>(sp => sp.GetRequiredService<PanelClient>());
         builder.Services.AddHostedService<PanelSyncService>();
+        builder.Services.AddSingleton<Utils.Proxy.ImageOptimizer.ImageOptimizerService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<Utils.Proxy.ImageOptimizer.ImageOptimizerService>());
         builder.Services.AddSingleton<ReverseProxyManager>();
         builder.Services.AddSingleton<StaticFileServerManager>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<StaticFileServerManager>());

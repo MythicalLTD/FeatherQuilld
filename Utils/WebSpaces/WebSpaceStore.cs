@@ -216,6 +216,7 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
                 WafDenyIps = SanitizeDenyIps(remote.WafDenyIps),
                 WafDenyPaths = SanitizeDenyPaths(remote.WafDenyPaths),
                 WafSettings = remote.WafSettings is null ? null : WafSettingsSanitizer.Sanitize(remote.WafSettings),
+                Performance = remote.PerformanceSettings is null ? null : PerformanceSettingsSanitizer.Sanitize(remote.PerformanceSettings),
                 BackendPort = remote.BackendPort,
                 BackendHost = NormalizeBackendHost(remote.BackendHost),
                 ContainerPort = containerPort,
@@ -593,6 +594,7 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             space.WafDenyIps = SanitizeDenyIps(remote.WafDenyIps);
             space.WafDenyPaths = SanitizeDenyPaths(remote.WafDenyPaths);
             space.WafSettings = remote.WafSettings is null ? null : WafSettingsSanitizer.Sanitize(remote.WafSettings);
+            space.Performance = remote.PerformanceSettings is null ? null : PerformanceSettingsSanitizer.Sanitize(remote.PerformanceSettings);
             space.DiskLimitBytes = diskBytes;
             space.CpuLimit = cpuLimit;
             space.MemoryLimitMiB = memoryLimitMiB;
