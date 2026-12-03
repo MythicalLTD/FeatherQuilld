@@ -106,6 +106,59 @@ public class ImageOptimizerReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Upstream_NotModifiedWithoutContentType_KeepsCachedHit()
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(1400, 900);
+        using var backend = new ImageTestSupport.FakeBackend((path, inm) =>
+        {
+            var headers = new Dictionary<string, string> { ["ETag"] = "\"v1\"" };
+            if (inm == "\"v1\"")
+                return (304, "", headers, Array.Empty<byte>());
+            return (200, "image/jpeg", headers, jpeg);
+        });
+
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var first = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("miss", Status(first));
+            var second = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("hit", Status(second));
+            Assert.Equal("image/webp", second.Content.Headers.ContentType?.MediaType);
+        }
+    }
+
+    [Fact]
+    public async Task Upstream_VaryAcceptAndAcceptEncoding_IsPreserved()
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(1400, 900);
+        using var backend = new ImageTestSupport.FakeBackend((path, _) =>
+            (200, "image/jpeg", new Dictionary<string, string> { ["Vary"] = "Accept, Accept-Encoding" }, jpeg));
+
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var r = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("image/webp", r.Content.Headers.ContentType?.MediaType);
+            var vary = string.Join(", ", r.Headers.Vary);
+            Assert.Contains("Accept-Encoding", vary);
+            Assert.Contains("Accept", vary);
+        }
+    }
+
+    [Fact]
     public void Cache_SkipMarkersAreBounded_AndConcurrentStoresCountOnce()
     {
         var cache = new ImageVariantCache(Path.Combine(_root, "cache"));
@@ -121,11 +174,14 @@ public class ImageOptimizerReviewTests : IDisposable
         Assert.Equal(16, site.Files);
         Assert.Equal(16 * 1024, site.Bytes);
 
+        // One marker per distinct request path: every marker also creates its own path directory.
         for (var i = 0; i < ImageVariantCache.MaxSkipMarkersPerSite + 50; i++)
-            cache.MarkSkipped(uuid, cache.SkipFile(uuid, pathKey, "s" + i));
+            cache.MarkSkipped(uuid, cache.SkipFile(uuid, ImageVariantCache.PathKey("/p" + i + ".jpg"), "s" + i));
         cache.Rescan(uuid);
         Assert.True(cache.Site(uuid).Skips <= ImageVariantCache.MaxSkipMarkersPerSite,
             $"skips={cache.Site(uuid).Skips}");
+        var dirs = Directory.EnumerateDirectories(cache.SiteDir(uuid), "*", SearchOption.AllDirectories).Count();
+        Assert.True(dirs <= ImageVariantCache.MaxSkipMarkersPerSite + 256, $"dirs={dirs}");
     }
 
     [Theory]

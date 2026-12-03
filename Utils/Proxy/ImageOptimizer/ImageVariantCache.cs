@@ -105,6 +105,15 @@ public sealed class ImageVariantCache
             {
                 fi.Delete();
                 state.Skips--;
+                var parent = fi.DirectoryName;
+                if (parent is not null && Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any())
+                {
+                    Directory.Delete(parent);
+                    var shard = Path.GetDirectoryName(parent);
+                    if (shard is not null && shard != SiteDir(space) && Directory.Exists(shard)
+                        && !Directory.EnumerateFileSystemEntries(shard).Any())
+                        Directory.Delete(shard);
+                }
             }
             catch { /* skip */ }
         }
@@ -273,29 +282,35 @@ public sealed class ImageVariantCache
             return 0;
         var cutoff = DateTime.UtcNow - maxAge;
         var removed = 0;
-        try
+        var state = _sites.GetOrAdd(space, _ => new SiteState());
+        lock (state.Gate)
         {
-            foreach (var fi in dir.EnumerateFiles("*", new EnumerationOptions
+            try
             {
-                RecurseSubdirectories = true,
-                IgnoreInaccessible = true,
-                AttributesToSkip = FileAttributes.ReparsePoint,
-            }).ToList())
-            {
-                var lastUse = fi.LastAccessTimeUtc > fi.LastWriteTimeUtc ? fi.LastAccessTimeUtc : fi.LastWriteTimeUtc;
-                if (lastUse >= cutoff)
-                    continue;
-                try
+                foreach (var fi in dir.EnumerateFiles("*", new EnumerationOptions
                 {
-                    fi.Delete();
-                    removed++;
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                }).ToList())
+                {
+                    var lastUse = fi.LastAccessTimeUtc > fi.LastWriteTimeUtc ? fi.LastAccessTimeUtc : fi.LastWriteTimeUtc;
+                    if (lastUse >= cutoff)
+                        continue;
+                    try
+                    {
+                        fi.Delete();
+                        removed++;
+                    }
+                    catch { /* skip */ }
                 }
-                catch { /* skip */ }
-            }
 
-            RemoveEmptyDirs(dir.FullName);
+                RemoveEmptyDirs(dir.FullName);
+            }
+            catch { /* best effort */ }
+
+            state.Scanned = false;
         }
-        catch { /* best effort */ }
 
         Rescan(space);
         return removed;
@@ -347,7 +362,6 @@ public sealed class ImageVariantCache
             state.Scanned = false;
         }
 
-        _sites.TryRemove(space, out _);
         return removed;
     }
 

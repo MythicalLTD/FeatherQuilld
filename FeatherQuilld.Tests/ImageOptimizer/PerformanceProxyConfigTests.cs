@@ -25,8 +25,8 @@ public class PerformanceProxyConfigTests : IDisposable
         var config = ImageTestSupport.Config(_root, _optPort, provider);
         using var images = new ImageOptimizerService(config);
         var plain = new WebSpace { Uuid = Guid.NewGuid(), Domains = ["plain.test"], DocumentRoot = "public" };
-        var withoutService = new ReverseProxyManager(config).BuildConfig([plain]);
-        var withService = new ReverseProxyManager(config, images: images).BuildConfig([plain]);
+        var withoutService = new ReverseProxyManager(config) { ReloadEnabled = false }.BuildConfig([plain]);
+        var withService = new ReverseProxyManager(config, images: images) { ReloadEnabled = false }.BuildConfig([plain]);
         Assert.Equal(withoutService, withService);
         Assert.DoesNotContain("fq_", withService);
     }
@@ -40,7 +40,7 @@ public class PerformanceProxyConfigTests : IDisposable
         using var images = new ImageOptimizerService(config);
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
         var off = new WebSpace { Uuid = Guid.NewGuid(), Domains = ["off.test"], DocumentRoot = "public", CreatedAt = DateTimeOffset.UtcNow.AddMinutes(1) };
-        var mgr = new ReverseProxyManager(config, images: images);
+        var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
 
         mgr.Rebuild([on, off]);
         Assert.True(images.IsListening);
@@ -73,7 +73,7 @@ public class PerformanceProxyConfigTests : IDisposable
         var config = ImageTestSupport.Config(_root, _optPort, "traefik");
         using var images = new ImageOptimizerService(config);
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", backendPort: 20500, staticCache: true);
-        var mgr = new ReverseProxyManager(config, images: images);
+        var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
         mgr.Rebuild([on]);
         Assert.False(images.IsListening);
         Assert.DoesNotContain("fq_", mgr.BuildConfig([on]));
@@ -87,7 +87,7 @@ public class PerformanceProxyConfigTests : IDisposable
         var config = ImageTestSupport.Config(_root, _optPort, provider);
         using var images = new ImageOptimizerService(config);
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
-        var mgr = new ReverseProxyManager(config, images: images);
+        var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
         mgr.Rebuild([on]);
         var cfg = mgr.BuildConfig([on]);
 
@@ -118,7 +118,7 @@ public class PerformanceProxyConfigTests : IDisposable
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
         on.WafEnabled = true;
         on.WafSettings = new WafSettings { Mode = "block" };
-        var mgr = new ReverseProxyManager(config, images: images);
+        var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
         mgr.Rebuild([on]);
         var cfg = mgr.BuildConfig([on]);
 
@@ -143,7 +143,7 @@ public class PerformanceProxyConfigTests : IDisposable
         var config = ImageTestSupport.Config(_root, _optPort, "caddy");
         using var images = new ImageOptimizerService(config);
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
-        var mgr = new ReverseProxyManager(config, images: images);
+        var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
         var cfg = mgr.BuildConfig([on]);
         Assert.Contains("intercept @fq_assets {", cfg);
         Assert.Contains("@fq_ok status 2xx 304", cfg);

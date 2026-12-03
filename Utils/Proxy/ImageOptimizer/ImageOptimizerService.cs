@@ -37,7 +37,7 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     private readonly ConcurrentDictionary<Guid, SiteStats> _stats = new();
     private readonly ConcurrentDictionary<Guid, RateWindow> _rate = new();
     private readonly ConcurrentDictionary<string, UpstreamMeta> _meta = new();
-    private readonly ConcurrentDictionary<string, Lazy<Task<TranscodeResult>>> _inflight = new();
+    private readonly ConcurrentDictionary<string, InflightJob> _inflight = new();
     private readonly SemaphoreSlim _convertGate;
     private readonly object _bufferGate = new();
     private long _bufferedBytes;
@@ -547,7 +547,7 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
             var policyHeaders = MergeNotModifiedHeaders(known.CacheControl, response);
             var varyFields = VaryFields(response.Headers);
             if (IsEligibleResponseHeaders(response.Content.Headers, policyHeaders, response.Headers.Contains("Set-Cookie"),
-                    varyFields, MaxSourceBytes(images)))
+                    varyFields, MaxSourceBytes(images), notModified: true))
             {
                 var cacheControl = response.Headers.CacheControl?.ToString() ?? known.CacheControl;
                 if (!string.Equals(cacheControl, known.CacheControl, StringComparison.Ordinal))
@@ -584,15 +584,17 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         byte[] body;
         bool complete;
         var idle = UpstreamIdleTimeout();
+        var handedToJob = false;
         try
         {
             try
             {
                 (body, complete) = await ReadBoundedAsync(response, max, idle, ctx.RequestAborted).ConfigureAwait(false);
             }
-            finally
+            catch (TimeoutException)
             {
-                ReleaseBuffer(reservation);
+                AbortResponse(ctx);
+                return;
             }
 
             if (!complete)
@@ -601,12 +603,26 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
                 await CopyResponseAsync(ctx, response, body, "bypass").ConfigureAwait(false);
                 return;
             }
+
+            await ProcessBufferedUpstreamAsync(ctx, space, response, body, images, format, quality, width, upstreamQuery,
+                pathKey, metaKey, reservation, () => handedToJob = true).ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        finally
         {
-            AbortResponse(ctx);
-            return;
+            // The body stays in memory until this request (or the conversion job it started) is done with it.
+            if (!handedToJob)
+                ReleaseBuffer(reservation);
         }
+    }
+
+    private async Task ProcessBufferedUpstreamAsync(HttpContext ctx, WebSpace space, HttpResponseMessage response, byte[] body,
+        ImageOptimizationSettings images, ImageOutputFormat format, int quality, int width, string upstreamQuery,
+        string pathKey, string metaKey, long reservation, Action markHandedToJob)
+    {
+        var path = ctx.Request.Path.Value ?? "/";
+        var host = ctx.Request.Host.Host.ToLowerInvariant();
+        string VariantKey(string validator) =>
+            string.Join('|', "up", host, path, upstreamQuery, validator, format, width, quality, images.MaxWidth);
 
         var validator = response.Headers.ETag?.ToString()
                         ?? response.Content.Headers.LastModified?.ToString("R")
@@ -636,7 +652,8 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
             return;
         }
 
-        var result = await ConvertAsync(variantKey, body, format, quality, width > 0 ? width : images.MaxWidth)
+        markHandedToJob();
+        var result = await ConvertAsync(variantKey, body, format, quality, width > 0 ? width : images.MaxWidth, reservation)
             .ConfigureAwait(false);
         if (result is null)
         {
@@ -660,10 +677,15 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         IsEligibleResponseHeaders(response.Content.Headers, response.Headers.CacheControl?.ToString(),
             response.Headers.Contains("Set-Cookie"), VaryFields(response.Headers), maxBytes);
 
+    /// <param name="notModified">
+    /// A 304 carries no representation, so it often has no Content-Type or Content-Length; those checks only apply
+    /// when the header is present.
+    /// </param>
     private static bool IsEligibleResponseHeaders(System.Net.Http.Headers.HttpContentHeaders content, string? cacheControl,
-        bool hasSetCookie, IReadOnlyList<string> varyFields, long maxBytes)
+        bool hasSetCookie, IReadOnlyList<string> varyFields, long maxBytes, bool notModified = false)
     {
-        if (!ImageRequestPolicy.IsEligibleSourceContentType(content.ContentType?.MediaType))
+        var mediaType = content.ContentType?.MediaType;
+        if (!(notModified && mediaType is null) && !ImageRequestPolicy.IsEligibleSourceContentType(mediaType))
             return false;
         if (content.ContentEncoding.Any(e => !string.Equals(e, "identity", StringComparison.OrdinalIgnoreCase)))
             return false;
@@ -686,8 +708,10 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     private static string? WithVaryAccept(string? vary)
     {
         var fields = (vary ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
-        if (fields.Any(f => f == "*" || string.Equals(f, "Accept", StringComparison.OrdinalIgnoreCase)))
+        if (fields.Any(f => f == "*"))
             return null;
+        if (fields.Any(f => string.Equals(f, "Accept", StringComparison.OrdinalIgnoreCase)))
+            return string.Join(", ", fields);
         return fields.Count == 0 ? "Accept" : string.Join(", ", fields) + ", Accept";
     }
 
@@ -845,12 +869,17 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     /// Bounded conversion: identical concurrent requests share one job, the node-wide semaphore caps parallel work,
     /// and a request that cannot get a slot within 2 s gets the original instead of queueing. Null = busy.
     /// </summary>
-    private async Task<TranscodeResult?> ConvertAsync(string key, byte[] source, ImageOutputFormat format, int quality, int maxWidth)
+    private async Task<TranscodeResult?> ConvertAsync(string key, byte[] source, ImageOutputFormat format, int quality, int maxWidth,
+        long releaseBufferBytes = 0)
     {
-        var lazy = _inflight.GetOrAdd(key, _ => new Lazy<Task<TranscodeResult>>(async () =>
+        var job = _inflight.GetOrAdd(key, _ => new InflightJob());
+        if (releaseBufferBytes > 0)
+            Interlocked.Add(ref job.BufferBytes, releaseBufferBytes);
+        var lazy = job.Start(() => new Lazy<Task<TranscodeResult>>(async () =>
         {
             if (!await _convertGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false))
                 return new TranscodeResult(TranscodeOutcome.Failed, Error: "busy");
+            var workerDone = job.Done;
             var permitOwnedByWorker = false;
             try
             {
@@ -865,7 +894,11 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
                 if (finished != work)
                 {
                     permitOwnedByWorker = true;
-                    work.ContinueWith(_ => { _convertGate.Release(); }, TaskScheduler.Default);
+                    work.ContinueWith(_ =>
+                    {
+                        _convertGate.Release();
+                        workerDone.TrySetResult();
+                    }, TaskScheduler.Default);
                     return new TranscodeResult(TranscodeOutcome.TimedOut);
                 }
 
@@ -876,20 +909,38 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
             finally
             {
                 if (!permitOwnedByWorker)
+                {
                     _convertGate.Release();
+                    workerDone.TrySetResult();
+                }
             }
         }));
 
-        try
+        // Only forget the job once its worker is done; a timed-out worker keeps its key while it runs. The
+        // buffer budget held for the source bytes is released at the same point.
+        _ = job.Done.Task.ContinueWith(_ =>
         {
-            var result = await lazy.Value.ConfigureAwait(false);
-            return result is { Outcome: TranscodeOutcome.Failed, Error: "busy" } ? null : result;
-        }
-        finally
+            _inflight.TryRemove(new KeyValuePair<string, InflightJob>(key, job));
+            var held = Interlocked.Exchange(ref job.BufferBytes, 0);
+            if (held > 0)
+                ReleaseBuffer(held);
+        }, TaskScheduler.Default);
+
+        var result = await lazy.Value.ConfigureAwait(false);
+        return result is { Outcome: TranscodeOutcome.Failed, Error: "busy" } ? null : result;
+    }
+
+    /// <summary>One shared conversion: its result, when its worker really ends, and the buffer budget it holds.</summary>
+    private sealed class InflightJob
+    {
+        private Lazy<Task<TranscodeResult>>? _result;
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public long BufferBytes;
+
+        public Lazy<Task<TranscodeResult>> Start(Func<Lazy<Task<TranscodeResult>>> factory)
         {
-            // Only forget the job once its worker is done; a timed-out worker keeps its key while it runs.
-            _ = lazy.Value.ContinueWith(_ =>
-                _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<TranscodeResult>>>(key, lazy)), TaskScheduler.Default);
+            lock (this)
+                return _result ??= factory();
         }
     }
 

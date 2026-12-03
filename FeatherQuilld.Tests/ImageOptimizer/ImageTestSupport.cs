@@ -131,7 +131,8 @@ internal static class ImageTestSupport
                                     inm = l[14..].Trim();
                             Interlocked.Increment(ref Hits);
                             var (status, ct, headers, body) = handler(parts[1], inm);
-                            var head = $"HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\nContent-Length: {(status == 304 ? 0 : body.Length)}\r\nConnection: close\r\n";
+                            var head = $"HTTP/1.1 {status} X\r\n" + (ct.Length > 0 ? $"Content-Type: {ct}\r\n" : "")
+                                       + $"Content-Length: {(status == 304 ? 0 : body.Length)}\r\nConnection: close\r\n";
                             foreach (var (k, v) in headers)
                                 head += $"{k}: {v}\r\n";
                             head += "\r\n";
