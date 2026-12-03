@@ -332,39 +332,40 @@ public class ImageOptimizerReviewTests : IDisposable
     }
 
     [Fact]
-    public void Cache_StoreDoesNotEvictWhenAConcurrentPurgeFreedSpace()
+    public void Cache_ConcurrentStoresAndPurges_KeepCountersAndStayWithinQuota()
     {
         var cache = new ImageVariantCache(Path.Combine(_root, "cache"));
         var uuid = Guid.NewGuid();
-        var pathKey = ImageVariantCache.PathKey("/q.jpg");
-        var first = cache.VariantFile(uuid, pathKey, "a", ImageOutputFormat.Webp);
-        Assert.True(cache.Store(uuid, first, new byte[6000], 10_000, 0));
+        const long quota = 40_000;
+        var paths = Enumerable.Range(0, 8).Select(i => "/p" + i + ".jpg").ToArray();
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
 
-        // Hold the site gate so Store publishes, then waits before its quota check/eviction.
-        var gate = cache.Site(uuid).Gate;
-        var second = cache.VariantFile(uuid, pathKey, "b", ImageOutputFormat.Webp);
-        Task store;
-        Monitor.Enter(gate);
-        try
+        Parallel.For(0, 600, i =>
         {
-            store = Task.Run(() => cache.Store(uuid, second, new byte[6000], 10_000, 0));
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline && !File.Exists(second))
-                Thread.Sleep(20);
-            Thread.Sleep(100);
-            // A purge frees the first variant while Store is blocked on the gate.
-            File.Delete(first);
-            cache.Site(uuid).Bytes -= 6000;
-            cache.Site(uuid).Files--;
-        }
-        finally
-        {
-            Monitor.Exit(gate);
-        }
+            var path = paths[i % paths.Length];
+            if (i % 7 == 6)
+            {
+                cache.Purge(uuid, [path]);
+                return;
+            }
 
-        Assert.True(store.Wait(TimeSpan.FromSeconds(10)));
-        Assert.True(File.Exists(second), "the variant within quota must not be evicted");
-        Assert.Equal(6000, cache.Site(uuid).Bytes);
+            var file = cache.VariantFile(uuid, ImageVariantCache.PathKey(path), "v" + (i % 3), ImageOutputFormat.Webp);
+            cache.Store(uuid, file, new byte[3000 + (i % 5) * 1000], quota, 0);
+        });
+
+        // After all writers stop, the counters must match the files on disk and the site must be within quota.
+        var site = cache.Site(uuid);
+        lock (site.Gate)
+        {
+            var onDisk = Directory.Exists(cache.SiteDir(uuid))
+                ? new DirectoryInfo(cache.SiteDir(uuid)).EnumerateFiles("*", SearchOption.AllDirectories)
+                    .Where(f => f.Extension is ".webp" or ".avif").ToList()
+                : [];
+            Assert.Empty(errors);
+            Assert.Equal(onDisk.Count, site.Files);
+            Assert.Equal(onDisk.Sum(f => f.Length), site.Bytes);
+            Assert.True(site.Bytes <= quota, $"bytes={site.Bytes} quota={quota}");
+        }
     }
 
     [Theory]

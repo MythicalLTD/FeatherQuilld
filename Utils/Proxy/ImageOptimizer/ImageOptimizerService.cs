@@ -44,6 +44,7 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     internal long BufferedSourceBytes { get { lock (_bufferGate) return _bufferedBytes; } }
     internal int InflightConversions => _inflight.Count;
     private readonly SemaphoreSlim _convertGate;
+    private const int ReadChunkBytes = 81920;
     private readonly object _bufferGate = new();
     private long _bufferedBytes;
     private readonly HttpClient _http;
@@ -637,9 +638,10 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
 
         var max = MaxSourceBytes(images);
         var expected = response.Content.Headers.ContentLength ?? 0;
-        // A known length is reserved once. Without one the body is collected in a growing buffer that can briefly
-        // hold about three times the source limit (old buffer + doubled buffer + final copy), so that is reserved.
-        var reservation = expected > 0 ? expected : 3 * max;
+        // A known length is reserved for the exact array plus the small probe buffer. Without one the body is
+        // collected in one buffer capped at the source limit plus one chunk, and copied once: the reservation
+        // covers both.
+        var reservation = expected > 0 ? expected + ReadChunkBytes : 2 * max + 2L * ReadChunkBytes;
         if (!TryReserveBuffer(reservation))
         {
             await CopyResponseAsync(ctx, response, null, "busy").ConfigureAwait(false);
@@ -883,7 +885,8 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     {
         var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         var known = response.Content.Headers.ContentLength ?? -1;
-        var buffer = new byte[81920];
+        // Allocated only when needed, so the known-length path does not pay for it.
+        byte[]? probe = null;
         if (known > 0 && known <= max)
         {
             // Read straight into the exact array: no second copy and no buffer growth.
@@ -898,19 +901,27 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
             }
 
             // More data than announced: treat it like an oversized chunked body.
-            var extra = await ReadWithIdleTimeoutAsync(stream, buffer, idle, ct).ConfigureAwait(false);
+            probe = new byte[ReadChunkBytes];
+            var extra = await ReadWithIdleTimeoutAsync(stream, probe, idle, ct).ConfigureAwait(false);
             return (exact, extra == 0);
         }
 
-        using var ms = new MemoryStream();
+        // One buffer that never grows past max + one chunk (no doubling, so no second buffer), plus the final
+        // exact copy: at most 2 * (max + chunk) in total.
+        var chunk = (int)Math.Min(ReadChunkBytes, Math.Max(1, max));
+        var data = new byte[max + chunk];
+        var length = 0;
         while (true)
         {
-            var read = await ReadWithIdleTimeoutAsync(stream, buffer, idle, ct).ConfigureAwait(false);
+            if (length == data.Length)
+                return (data, false); // more than max + chunk: relay the prefix and the rest of the stream
+            var read = await ReadWithIdleTimeoutAsync(stream, data.AsMemory(length, Math.Min(chunk, data.Length - length)),
+                idle, ct).ConfigureAwait(false);
             if (read == 0)
-                return (ms.ToArray(), true);
-            ms.Write(buffer, 0, read);
-            if (ms.Length > max)
-                return (ms.ToArray(), false);
+                return (length == data.Length ? data : data[..length], true);
+            length += read;
+            if (length > max)
+                return (length == data.Length ? data : data[..length], false);
         }
     }
 
@@ -922,12 +933,11 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     {
         await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
             81920, useAsync: true);
-        if (fs.Length > admitted)
+        var length = fs.Length; // captured once: the check and the allocation use the same value
+        if (length > admitted)
             return null;
-        var data = new byte[fs.Length];
+        var data = new byte[length];
         await fs.ReadExactlyAsync(data, ct).ConfigureAwait(false);
-        if (fs.Length != data.Length)
-            return null;
         var one = new byte[1];
         return await fs.ReadAsync(one, ct).ConfigureAwait(false) == 0 ? data : null;
     }

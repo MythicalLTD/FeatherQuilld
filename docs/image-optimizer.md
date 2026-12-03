@@ -51,8 +51,8 @@ Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (s
   released when the worker really finishes.
 - Image bodies buffered for conversion (upstream and static files) share a node-wide memory budget
   (`max_buffered_source_mb`); when it is used up, further images are streamed to the visitor untouched. A body with a known
-  length is reserved once and read straight into its final array. Without a length it is collected in a growing buffer, so
-  three times the source limit is reserved for it. A reservation is held until both the request and any conversion worker
+  length is reserved for the exact array it is read into plus a small probe buffer. Without a length it is collected in one
+  buffer capped at the source limit plus one chunk and copied once, so twice the source limit plus two chunks is reserved. A reservation is held until both the request and any conversion worker
   that still reads the body are done.
 - A static file is read again, bounded to the size admitted by the budget; if it grew or was replaced in between, the
   original is served as-is.
