@@ -36,6 +36,10 @@ public sealed class PanelWebSpaceConfig
     [JsonPropertyName("waf_settings")]
     public FeatherQuilld.Utils.WebSpaces.WafSettings? WafSettings { get; set; }
 
+    /// <summary>Image optimization + cache headers; null from panels that predate them (all off).</summary>
+    [JsonPropertyName("performance_settings")]
+    public FeatherQuilld.Utils.WebSpaces.PerformanceSettings? PerformanceSettings { get; set; }
+
     [JsonPropertyName("backend_port")]
     public int BackendPort { get; set; }
 

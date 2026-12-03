@@ -30,6 +30,9 @@ public sealed class WebSpace
     /// <summary>Layer-7 firewall settings from the panel. Null = legacy behaviour (fixed headers + deny lists).</summary>
     [JsonPropertyName("waf_settings")]
     public WafSettings? WafSettings { get; set; }
+    /// <summary>Image optimization + static cache headers from the panel. Null = everything off.</summary>
+    [JsonPropertyName("performance_settings")]
+    public PerformanceSettings? Performance { get; set; }
     public int BackendPort { get; set; }
     /// <summary>Optional per-space proxy upstream override (empty = node proxy default).</summary>
     public string BackendHost { get; set; } = "";

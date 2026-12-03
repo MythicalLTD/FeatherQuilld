@@ -38,7 +38,12 @@ internal static class CaddyWafBuilder
     private const string BadAgentPattern =
         "(?i)(sqlmap|nikto|nmap|masscan|acunetix|nessus|openvas|wpscan|dirbuster|gobuster|havij|zgrab|nuclei|fimap|w3af|arachni|metasploit|jaeles)";
 
-    public static void Append(StringBuilder sb, WebSpace space, IReadOnlyList<string> domains, string rootDirectory)
+    /// <param name="extraErrorHandlers">
+    /// Lines (indented with two tabs) placed in the site's <c>handle_errors</c> block before the WAF block page. A
+    /// site block may only have one <c>handle_errors</c>; a second one silently replaces the first.
+    /// </param>
+    public static void Append(StringBuilder sb, WebSpace space, IReadOnlyList<string> domains, string rootDirectory,
+        string? extraErrorHandlers = null)
     {
         if (space.WafSettings is null)
             return;
@@ -46,7 +51,17 @@ internal static class CaddyWafBuilder
         // Settings normally arrive sanitized from the store; check again so this generator is safe on its own.
         var s = WafSettingsSanitizer.Sanitize(space.WafSettings);
         if (s.Mode == "off")
+        {
+            if (extraErrorHandlers is not null)
+            {
+                sb.AppendLine("\thandle_errors {");
+                sb.Append(extraErrorHandlers);
+                sb.AppendLine("\t}");
+            }
+
             return;
+        }
+
 
         var block = s.Mode == "block";
         var status = s.BlockPage.Status;
@@ -270,9 +285,15 @@ internal static class CaddyWafBuilder
         foreach (var rule in rules)
             sb.AppendLine(rule);
 
-        if (usedErrors)
+        if (usedErrors || extraErrorHandlers is not null)
         {
             sb.AppendLine("\thandle_errors {");
+            if (extraErrorHandlers is not null)
+                sb.Append(extraErrorHandlers);
+        }
+
+        if (usedErrors)
+        {
             // "interruption triggered" is how Coraza reports a request it stopped.
             var messages = corazaPath is not null ? $"in [\"{ErrorMessage}\", \"interruption triggered\"]" : $"== \"{ErrorMessage}\"";
             var expression = $"{{http.error.message}} {messages}";
@@ -286,8 +307,10 @@ internal static class CaddyWafBuilder
             sb.AppendLine("\t\t\ttemplates");
             sb.AppendLine("\t\t\tfile_server");
             sb.AppendLine("\t\t}");
-            sb.AppendLine("\t}");
         }
+
+        if (usedErrors || extraErrorHandlers is not null)
+            sb.AppendLine("\t}");
     }
 
     /// <summary>True when the generated Caddyfile needs the global <c>order rate_limit before basic_auth</c> option for this WebSpace.</summary>
