@@ -8,7 +8,7 @@ exactly as before until the panel turns a feature on.
 | Feature | What it does |
 | --- | --- |
 | Image optimization | Converts JPEG/PNG to WebP or AVIF on the fly when the browser's `Accept` header lists them, optionally resizes (`?w=`), and keeps the result in an on-disk cache. |
-| Static cache headers | Adds `Cache-Control` for CSS/JS/fonts/media and images, `immutable` for hashed file names (and `/_next/static/`), optional `no-cache` for HTML. An existing `Cache-Control` from the site's app is never overwritten. Defaults are only added to `2xx`/`304` responses, so error pages are not cached. |
+| Static cache headers | Adds `Cache-Control` for CSS/JS/fonts/media and images, `immutable` for hashed file names (and `/_next/static/`), optional `no-cache` for HTML. An existing `Cache-Control` from the site's app is never overwritten. Quilld only adds its default `Cache-Control` to `2xx`/`304` responses, never to error responses; a `Cache-Control` the site's own app sends on an error response is kept as it is. |
 
 Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (status `supported: false`).
 
@@ -19,10 +19,10 @@ Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (s
   only for sites that enabled images.
 - Static WebSpaces are read from disk. App WebSpaces (PHP, containers, ...) are fetched from the site's own backend, so
   `.htaccess`, authentication and rewrites still apply. Only `200` responses that are shared-cacheable are converted;
-  `private`, `no-store`, `Set-Cookie` or `Vary: Cookie` responses are passed through unchanged.
+  `private`, `no-store`, `no-transform`, `Set-Cookie` or `Vary: Cookie` responses are passed through unchanged.
 - Responses whose `Vary` names anything other than `Accept`/`Accept-Encoding` (for example `Accept-Language`) are passed
   through unchanged; when the origin sends `Accept-Encoding` in `Vary`, it is kept next to `Accept` on the converted response.
-- For app sites the forwarded query string is part of the cache identity, because the backend receives it unchanged and may
+- For app sites the forwarded query string and the client's `Accept` value are part of the cache identity, because the backend receives them unchanged and may
   return a different image. A `304` from the backend that carries a new `Cache-Control` is re-checked; if it no longer
   allows shared caching, the original is fetched again and relayed untouched.
 - Each proxy -> optimizer request carries a per-site token (HMAC of a node secret and the WebSpace uuid), so one site can
@@ -65,7 +65,7 @@ system:
   proxy:
     image_optimizer:
       enabled: true
-      port: 8995
+      port: 8995                   # a change takes effect after a daemon restart
       cache_directory: ""          # default: <root>/image-cache
       max_concurrency: 0           # 0 = half the CPU cores
       max_source_mb: 25

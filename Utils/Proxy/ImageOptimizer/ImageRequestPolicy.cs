@@ -190,7 +190,8 @@ public static partial class ImageRequestPolicy
         if (string.IsNullOrWhiteSpace(cacheControl))
             return true;
         var cc = cacheControl.ToLowerInvariant();
-        return !cc.Contains("private") && !cc.Contains("no-store");
+        // no-transform forbids changing the content, so such a response is relayed as the origin sent it.
+        return !cc.Contains("private") && !cc.Contains("no-store") && !cc.Contains("no-transform");
     }
 
     /// <summary>

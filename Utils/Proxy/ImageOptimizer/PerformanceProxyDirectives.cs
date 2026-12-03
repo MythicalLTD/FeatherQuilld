@@ -33,7 +33,7 @@ public static class PerformanceProxyDirectives
 
         if (perf.StaticCache.Enabled)
         {
-            // Defaults go through `intercept`, so they are only applied to 2xx/304 responses: an error page for a
+            // Defaults go through a deferred `header` with a 2xx/304 response matcher, so an error page for a
             // hashed asset must not be cached for a year. A Cache-Control the site's own app sends is kept (`?`).
             var c = perf.StaticCache;
             if (c.ImmutableHashed)
@@ -77,11 +77,13 @@ public static class PerformanceProxyDirectives
 
     private static void AppendCaddyDefaultHeader(StringBuilder sb, string matcher, string value)
     {
-        sb.AppendLine($"\tintercept {matcher} {{");
-        sb.AppendLine("\t\t@fq_ok status 2xx 304");
-        sb.AppendLine("\t\thandle_response @fq_ok {");
-        sb.AppendLine($"\t\t\theader ?Cache-Control \"{value}\"");
-        sb.AppendLine("\t\t}");
+        // A deferred `header` runs after the response is produced and never re-runs the handler chain (unlike
+        // `intercept`, which sends the request downstream a second time). The `?` default keeps a Cache-Control
+        // the origin already sent; the response matcher limits the default to 2xx/304.
+        sb.AppendLine($"\theader {matcher} {{");
+        sb.AppendLine("\t\t@fq_default status 2xx 304");
+        sb.AppendLine($"\t\t?Cache-Control \"{value}\"");
+        sb.AppendLine("\t\tdefer");
         sb.AppendLine("\t}");
     }
 
@@ -132,6 +134,8 @@ public static class PerformanceProxyDirectives
             sb.AppendLine("\t\troute @fq_img_err {");
             sb.AppendLine("\t\t\t@fq_img_missing not file");
             sb.AppendLine("\t\t\trespond @fq_img_missing 404");
+            // The optimizer route matched on Accept, so the original served here must vary on Accept as well.
+            sb.AppendLine("\t\t\theader +Vary Accept");
             sb.AppendLine("\t\t\tfile_server {");
             sb.AppendLine("\t\t\t\tstatus 200");
             sb.AppendLine("\t\t\t}");
@@ -239,6 +243,11 @@ public static class PerformanceProxyDirectives
 
         sb.AppendLine("    }");
         if (!hasBackend)
-            sb.AppendLine($"    location @fq_file_{id} {{ try_files $uri =404; }}");
+        {
+            sb.AppendLine($"    location @fq_file_{id} {{");
+            sb.AppendLine("        add_header Vary Accept;");
+            sb.AppendLine("        try_files $uri =404;");
+            sb.AppendLine("    }");
+        }
     }
 }

@@ -36,6 +36,19 @@ public sealed class ImageVariantCache
 
     public static string PathKey(string requestPath) => ImageRequestPolicy.Hash("path:" + requestPath);
 
+    /// <summary>
+    /// One path identity for cache writes and purges: percent-decoded with repeated slashes collapsed. Unsafe paths
+    /// (dot segments, backslash, NUL) return null when <paramref name="rejectUnsafe"/> is set.
+    /// </summary>
+    public static string? CanonicalPath(string requestPath, bool rejectUnsafe = false)
+    {
+        var p = requestPath.StartsWith('/') ? requestPath : "/" + requestPath;
+        var rel = ImageRequestPolicy.SafeRelativePath(p);
+        if (rel is not null)
+            return "/" + rel;
+        return rejectUnsafe ? null : p;
+    }
+
     public string SiteDir(Guid space) => Path.Combine(_root, space.ToString("D"));
 
     public string PathDir(Guid space, string pathKey) =>
@@ -258,6 +271,9 @@ public sealed class ImageVariantCache
 
     private int EvictLocked(SiteState state, Guid space, long targetBytes)
     {
+        // A purge may have invalidated the counters after Site() returned: refresh them under this lock.
+        if (!state.Scanned)
+            ScanLocked(space, state);
         if (state.Bytes <= targetBytes)
             return 0;
         var removed = 0;
@@ -339,30 +355,35 @@ public sealed class ImageVariantCache
         var state = _sites.GetOrAdd(space, _ => new SiteState());
         lock (state.Gate)
         {
-            try
+            // Only files that are gone afterwards are reported as removed.
+            var targets = new List<string>();
+            if (paths is null || paths.Count == 0)
             {
-                if (paths is null || paths.Count == 0)
+                var dir = SiteDir(space);
+                if (Directory.Exists(dir))
+                    targets.Add(dir);
+            }
+            else
+            {
+                foreach (var path in paths)
                 {
-                    var dir = SiteDir(space);
-                    if (Directory.Exists(dir))
-                    {
-                        removed = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count();
-                        Directory.Delete(dir, recursive: true);
-                    }
-                }
-                else
-                {
-                    foreach (var path in paths)
-                    {
-                        var pd = PathDir(space, PathKey(path));
-                        if (!Directory.Exists(pd))
-                            continue;
-                        removed += Directory.EnumerateFiles(pd).Count();
-                        Directory.Delete(pd, recursive: true);
-                    }
+                    var pd = PathDir(space, PathKey(path));
+                    if (Directory.Exists(pd) && !targets.Contains(pd))
+                        targets.Add(pd);
                 }
             }
-            catch { /* best effort, counters are rescanned below */ }
+
+            foreach (var dir in targets)
+            {
+                var before = CountFiles(dir);
+                try
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                catch { /* best effort: a recursive delete can stop part-way */ }
+
+                removed += before - CountFiles(dir);
+            }
 
             state.Scanned = false;
         }
@@ -378,6 +399,18 @@ public sealed class ImageVariantCache
         {
             if (Guid.TryParseExact(Path.GetFileName(d), "D", out var g))
                 yield return g;
+        }
+    }
+
+    private static int CountFiles(string dir)
+    {
+        try
+        {
+            return Directory.Exists(dir) ? Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count() : 0;
+        }
+        catch
+        {
+            return 0;
         }
     }
 

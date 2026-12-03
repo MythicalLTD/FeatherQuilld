@@ -145,9 +145,10 @@ public class PerformanceProxyConfigTests : IDisposable
         var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
         var mgr = new ReverseProxyManager(config, images: images) { ReloadEnabled = false };
         var cfg = mgr.BuildConfig([on]);
-        Assert.Contains("intercept @fq_assets {", cfg);
-        Assert.Contains("@fq_ok status 2xx 304", cfg);
-        Assert.DoesNotContain("header @fq_assets ?Cache-Control", cfg);
+        Assert.DoesNotContain("intercept", cfg);
+        Assert.Contains("header @fq_assets {", cfg);
+        Assert.Contains("@fq_default status 2xx 304", cfg);
+        Assert.Contains("\t\tdefer", cfg);
     }
 
     private static int Count(string haystack, string needle)

@@ -338,7 +338,7 @@ public class ImageOptimizerReviewTests : IDisposable
         var uuid = Guid.NewGuid();
         const long quota = 40_000;
         var paths = Enumerable.Range(0, 8).Select(i => "/p" + i + ".jpg").ToArray();
-        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var stored = 0;
 
         Parallel.For(0, 600, i =>
         {
@@ -350,7 +350,8 @@ public class ImageOptimizerReviewTests : IDisposable
             }
 
             var file = cache.VariantFile(uuid, ImageVariantCache.PathKey(path), "v" + (i % 3), ImageOutputFormat.Webp);
-            cache.Store(uuid, file, new byte[3000 + (i % 5) * 1000], quota, 0);
+            if (cache.Store(uuid, file, new byte[3000 + (i % 5) * 1000], quota, 0))
+                Interlocked.Increment(ref stored);
         });
 
         // After all writers stop, the counters must match the files on disk and the site must be within quota.
@@ -361,10 +362,89 @@ public class ImageOptimizerReviewTests : IDisposable
                 ? new DirectoryInfo(cache.SiteDir(uuid)).EnumerateFiles("*", SearchOption.AllDirectories)
                     .Where(f => f.Extension is ".webp" or ".avif").ToList()
                 : [];
-            Assert.Empty(errors);
+            Assert.True(stored > 0, "no store succeeded");
             Assert.Equal(onDisk.Count, site.Files);
             Assert.Equal(onDisk.Sum(f => f.Length), site.Bytes);
             Assert.True(site.Bytes <= quota, $"bytes={site.Bytes} quota={quota}");
+        }
+    }
+
+    [Fact]
+    public async Task Upstream_NoTransform_IsRelayedUntouched()
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(800, 600);
+        using var backend = new ImageTestSupport.FakeBackend((_, _) =>
+            (200, "image/jpeg", new Dictionary<string, string> { ["Cache-Control"] = "public, no-transform" }, jpeg));
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var r = await http.SendAsync(ImageTestSupport.Get(_optPort, "/n.jpg", uuid, svc.SiteToken(uuid), "app.test", "image/webp"));
+            Assert.Equal("image/jpeg", r.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(jpeg, await r.Content.ReadAsByteArrayAsync());
+        }
+    }
+
+    [Fact]
+    public async Task Upstream_AcceptValue_IsPartOfCacheIdentity()
+    {
+        var uuid = Guid.NewGuid();
+        var a = ImageTestSupport.Jpeg(1200, 800);
+        var b = ImageTestSupport.Png(600, 1200);
+        // An origin that picks the image by the Accept header and only has Last-Modified as validator.
+        using var backend = new ImageTestSupport.FakeBackend((_, _, accept) =>
+        {
+            var headers = new Dictionary<string, string>
+            {
+                ["Last-Modified"] = "Wed, 02 Dec 2026 10:00:00 GMT",
+                ["Vary"] = "Accept",
+            };
+            var first = accept is null || !accept.Contains("image/*", StringComparison.Ordinal);
+            return (200, first ? "image/jpeg" : "image/png", headers, first ? a : b);
+        });
+
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var ra = await http.SendAsync(ImageTestSupport.Get(_optPort, "/a.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("miss", Status(ra));
+            Assert.True(IsLandscape(await ra.Content.ReadAsByteArrayAsync()));
+
+            var rb = await http.SendAsync(ImageTestSupport.Get(_optPort, "/a.jpg", uuid, token, "app.test", "image/webp,image/*;q=0.8"));
+            Assert.Equal("miss", Status(rb));
+            Assert.False(IsLandscape(await rb.Content.ReadAsByteArrayAsync()), "the second Accept must not reuse the first image");
+        }
+    }
+
+    private static bool IsLandscape(byte[] data)
+    {
+        using var img = NetVips.Image.NewFromBuffer(data);
+        return img.Width > img.Height;
+    }
+
+    [Fact]
+    public void ListenerPort_StaysAtTheBoundPort_AfterARuntimeConfigChange()
+    {
+        var config = ImageTestSupport.Config(_root, _optPort);
+        var svc = new ImageOptimizerService(config);
+        var space = ImageTestSupport.Space(Guid.NewGuid(), "p.test");
+        svc.Sync([space]);
+        using (svc)
+        {
+            Assert.True(svc.IsListening);
+            Assert.Equal(_optPort, svc.Port);
+            config.System.Proxy.ImageOptimizer.Port = _optPort + 1;
+            svc.Sync([space]);
+            Assert.Equal(_optPort, svc.Port);
         }
     }
 

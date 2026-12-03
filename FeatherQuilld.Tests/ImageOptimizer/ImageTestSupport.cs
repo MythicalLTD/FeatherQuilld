@@ -99,6 +99,12 @@ internal static class ImageTestSupport
         public int Hits;
 
         public FakeBackend(Func<string, string?, (int Status, string ContentType, Dictionary<string, string> Headers, byte[] Body)> handler)
+            : this((path, inm, _) => handler(path, inm))
+        {
+        }
+
+        /// <summary>Handler receives the request path, the If-None-Match value and the Accept value.</summary>
+        public FakeBackend(Func<string, string?, string?, (int Status, string ContentType, Dictionary<string, string> Headers, byte[] Body)> handler)
         {
             _listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
@@ -126,13 +132,19 @@ internal static class ImageTestSupport
                             var lines = sb.ToString().Split("\r\n");
                             var parts = lines[0].Split(' ');
                             string? inm = null;
+                            string? accept = null;
                             foreach (var l in lines.Skip(1))
+                            {
                                 if (l.StartsWith("If-None-Match:", StringComparison.OrdinalIgnoreCase))
                                     inm = l[14..].Trim();
+                                if (l.StartsWith("Accept:", StringComparison.OrdinalIgnoreCase))
+                                    accept = l[7..].Trim();
+                            }
                             Interlocked.Increment(ref Hits);
-                            var (status, ct, headers, body) = handler(parts[1], inm);
+                            var (status, ct, headers, body) = handler(parts[1], inm, accept);
                             var head = $"HTTP/1.1 {status} X\r\n" + (ct.Length > 0 ? $"Content-Type: {ct}\r\n" : "")
-                                       + $"Content-Length: {(status == 304 ? 0 : body.Length)}\r\nConnection: close\r\n";
+                                       + (status == 304 ? "" : $"Content-Length: {body.Length}\r\n")
+                                       + "Connection: close\r\n";
                             foreach (var (k, v) in headers)
                                 head += $"{k}: {v}\r\n";
                             head += "\r\n";
