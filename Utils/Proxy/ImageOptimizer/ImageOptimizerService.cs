@@ -38,6 +38,11 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     private readonly ConcurrentDictionary<Guid, RateWindow> _rate = new();
     private readonly ConcurrentDictionary<string, UpstreamMeta> _meta = new();
     private readonly ConcurrentDictionary<string, InflightJob> _inflight = new();
+
+    /// <summary>Test hooks: state of the shared conversion slots, the buffer budget and the in-flight jobs.</summary>
+    internal int FreeConversionSlots => _convertGate.CurrentCount;
+    internal long BufferedSourceBytes { get { lock (_bufferGate) return _bufferedBytes; } }
+    internal int InflightConversions => _inflight.Count;
     private readonly SemaphoreSlim _convertGate;
     private readonly object _bufferGate = new();
     private long _bufferedBytes;
@@ -452,7 +457,19 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         var lease = new BufferLease { Bytes = file.Length };
         try
         {
-            var source = await File.ReadAllBytesAsync(file.FullName, ctx.RequestAborted).ConfigureAwait(false);
+            // Read the path again, bounded to the size that was admitted: if the file grew or was replaced in
+            // between, it is served as-is instead of being buffered beyond the reservation or the source limit.
+            var source = await ReadFileBoundedAsync(file.FullName, file.Length, ctx.RequestAborted).ConfigureAwait(false);
+            if (source is null)
+            {
+                file.Refresh();
+                if (file.Exists)
+                    await ServeOriginalFileAsync(ctx, space, file, "original").ConfigureAwait(false);
+                else
+                    ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
             await ConvertDiskAsync(ctx, space, file, source, variantKey, variant, etag, skip, format, quality,
                 width > 0 ? width : images.MaxWidth, lease).ConfigureAwait(false);
         }
@@ -592,8 +609,12 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
                     varyFields, MaxSourceBytes(images), notModified: true))
             {
                 var cacheControl = response.Headers.CacheControl?.ToString() ?? known.CacheControl;
-                if (!string.Equals(cacheControl, known.CacheControl, StringComparison.Ordinal))
-                    _meta[metaKey] = known with { CacheControl = cacheControl };
+                // Remember the Vary fields this 304 announced, so a later 304 without Vary does not fall back
+                // to an older list.
+                var storeVary = VaryFields(response.Headers).Count > 0 || known.Vary is null ? varyFields : known.Vary;
+                if (!string.Equals(cacheControl, known.CacheControl, StringComparison.Ordinal)
+                    || !ReferenceEquals(storeVary, known.Vary))
+                    _meta[metaKey] = known with { CacheControl = cacheControl, Vary = storeVary };
                 Stats(space.Uuid).Inc(ref Stats(space.Uuid).Hits);
                 await ServeVariantFileAsync(ctx, candidate, format, ImageRequestPolicy.Etag(VariantKey(known.Validator)),
                     known.LastModified, cacheControl, "hit", varyFields).ConfigureAwait(false);
@@ -616,7 +637,9 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
 
         var max = MaxSourceBytes(images);
         var expected = response.Content.Headers.ContentLength ?? 0;
-        var reservation = expected > 0 ? expected : max;
+        // A known length is reserved once. Without one the body is collected in a growing buffer that can briefly
+        // hold about three times the source limit (old buffer + doubled buffer + final copy), so that is reserved.
+        var reservation = expected > 0 ? expected : 3 * max;
         if (!TryReserveBuffer(reservation))
         {
             await CopyResponseAsync(ctx, response, null, "busy").ConfigureAwait(false);
@@ -859,8 +882,27 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         TimeSpan idle, CancellationToken ct)
     {
         var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream();
+        var known = response.Content.Headers.ContentLength ?? -1;
         var buffer = new byte[81920];
+        if (known > 0 && known <= max)
+        {
+            // Read straight into the exact array: no second copy and no buffer growth.
+            var exact = new byte[known];
+            var filled = 0;
+            while (filled < exact.Length)
+            {
+                var n = await ReadWithIdleTimeoutAsync(stream, exact.AsMemory(filled), idle, ct).ConfigureAwait(false);
+                if (n == 0)
+                    return (exact[..filled], true);
+                filled += n;
+            }
+
+            // More data than announced: treat it like an oversized chunked body.
+            var extra = await ReadWithIdleTimeoutAsync(stream, buffer, idle, ct).ConfigureAwait(false);
+            return (exact, extra == 0);
+        }
+
+        using var ms = new MemoryStream();
         while (true)
         {
             var read = await ReadWithIdleTimeoutAsync(stream, buffer, idle, ct).ConfigureAwait(false);
@@ -872,8 +914,26 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads a static file into one exact array of at most <paramref name="admitted"/> bytes, without a second
+    /// copy. Null when the file is larger than that (it grew or was replaced since its size was checked).
+    /// </summary>
+    internal static async Task<byte[]?> ReadFileBoundedAsync(string path, long admitted, CancellationToken ct)
+    {
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            81920, useAsync: true);
+        if (fs.Length > admitted)
+            return null;
+        var data = new byte[fs.Length];
+        await fs.ReadExactlyAsync(data, ct).ConfigureAwait(false);
+        if (fs.Length != data.Length)
+            return null;
+        var one = new byte[1];
+        return await fs.ReadAsync(one, ct).ConfigureAwait(false) == 0 ? data : null;
+    }
+
     /// <summary>Reads once; throws <see cref="TimeoutException"/> when no data arrives within <paramref name="idle"/>.</summary>
-    private static async Task<int> ReadWithIdleTimeoutAsync(Stream stream, byte[] buffer, TimeSpan idle, CancellationToken ct)
+    private static async Task<int> ReadWithIdleTimeoutAsync(Stream stream, Memory<byte> buffer, TimeSpan idle, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(idle);

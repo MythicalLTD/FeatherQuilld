@@ -191,6 +191,67 @@ public class ImageOptimizerReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Upstream_VaryAnnouncedOn304_IsStored_ForLater304WithoutVary()
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(1400, 900);
+        var calls = 0;
+        using var backend = new ImageTestSupport.FakeBackend((_, inm) =>
+        {
+            var n = Interlocked.Increment(ref calls);
+            var headers = new Dictionary<string, string> { ["ETag"] = "\"v1\"" };
+            if (inm != "\"v1\"")
+            {
+                headers["Vary"] = "Accept";
+                return (200, "image/jpeg", headers, jpeg);
+            }
+
+            if (n == 2)
+                headers["Vary"] = "Accept, Accept-Encoding";
+            return (304, "", headers, Array.Empty<byte>());
+        });
+
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var first = await http.SendAsync(ImageTestSupport.Get(_optPort, "/v.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("miss", Status(first));
+            Assert.Equal(["Accept"], VaryTokens(first));
+
+            // 304 that announces Accept-Encoding as well.
+            var second = await http.SendAsync(ImageTestSupport.Get(_optPort, "/v.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("hit", Status(second));
+            Assert.Equal(["Accept", "Accept-Encoding"], VaryTokens(second));
+
+            // 304 without Vary: keep the list announced by the previous 304.
+            var third = await http.SendAsync(ImageTestSupport.Get(_optPort, "/v.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("hit", Status(third));
+            Assert.Equal(["Accept", "Accept-Encoding"], VaryTokens(third));
+        }
+    }
+
+    private static List<string> VaryTokens(HttpResponseMessage r) =>
+        r.Headers.Vary.Select(v => v.Trim()).Where(v => v.Length > 0).OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList();
+
+    [Fact]
+    public async Task StaticFile_ThatGrewAfterAdmission_IsNotBufferedBeyondTheAdmittedSize()
+    {
+        var path = Path.Combine(_root, "grown.jpg");
+        var data = ImageTestSupport.Jpeg(400, 300);
+        await File.WriteAllBytesAsync(path, data);
+        var same = await ImageOptimizerService.ReadFileBoundedAsync(path, data.Length, CancellationToken.None);
+        Assert.Equal(data, same);
+
+        await File.AppendAllBytesAsync(path, new byte[4096]);
+        Assert.Null(await ImageOptimizerService.ReadFileBoundedAsync(path, data.Length, CancellationToken.None));
+    }
+
+    [Fact]
     public void Cache_SkipMarkersAreBounded_AndConcurrentStoresCountOnce()
     {
         var cache = new ImageVariantCache(Path.Combine(_root, "cache"));
@@ -214,6 +275,96 @@ public class ImageOptimizerReviewTests : IDisposable
             $"skips={cache.Site(uuid).Skips}");
         var dirs = Directory.EnumerateDirectories(cache.SiteDir(uuid), "*", SearchOption.AllDirectories).Count();
         Assert.True(dirs <= ImageVariantCache.MaxSkipMarkersPerSite + 256, $"dirs={dirs}");
+    }
+
+    private static SemaphoreSlim ConvertGate(ImageOptimizerService svc) =>
+        (SemaphoreSlim)typeof(ImageOptimizerService).GetField("_convertGate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(svc)!;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BusyConversion_FinishesItsJob_AndReleasesInflightKeyAndBufferBudget(bool upstream)
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(800, 600);
+        using var backend = new ImageTestSupport.FakeBackend((_, _) => (200, "image/jpeg", new Dictionary<string, string>(), jpeg));
+        var space = ImageTestSupport.Space(uuid, "busy.test", upstream ? backend.Port : 0);
+        var dir = Path.Combine(_root, "data", uuid.ToString(), "public");
+        Directory.CreateDirectory(dir);
+        File.WriteAllBytes(Path.Combine(dir, "a.jpg"), jpeg);
+
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var gate = ConvertGate(svc);
+            var held = gate.CurrentCount;
+            // Occupy every conversion slot for longer than the 2 s admission wait.
+            for (var i = 0; i < held; i++)
+                Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(5)));
+            try
+            {
+                var busy = await http.SendAsync(ImageTestSupport.Get(_optPort, "/a.jpg", uuid, token, "busy.test", "image/webp"));
+                Assert.Equal("image/jpeg", busy.Content.Headers.ContentType?.MediaType);
+                Assert.Equal("busy", Status(busy));
+            }
+            finally
+            {
+                gate.Release(held);
+            }
+
+            // No worker was started: the job, its key and the buffer reservation must be gone.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && (svc.InflightConversions > 0 || svc.BufferedSourceBytes > 0))
+                await Task.Delay(50);
+            Assert.Equal(0, svc.InflightConversions);
+            Assert.Equal(0, svc.BufferedSourceBytes);
+            Assert.Equal(held, svc.FreeConversionSlots);
+
+            var retry = await http.SendAsync(ImageTestSupport.Get(_optPort, "/a.jpg", uuid, token, "busy.test", "image/webp"));
+            Assert.Equal("image/webp", retry.Content.Headers.ContentType?.MediaType);
+            Assert.Equal("miss", Status(retry));
+        }
+    }
+
+    [Fact]
+    public void Cache_StoreDoesNotEvictWhenAConcurrentPurgeFreedSpace()
+    {
+        var cache = new ImageVariantCache(Path.Combine(_root, "cache"));
+        var uuid = Guid.NewGuid();
+        var pathKey = ImageVariantCache.PathKey("/q.jpg");
+        var first = cache.VariantFile(uuid, pathKey, "a", ImageOutputFormat.Webp);
+        Assert.True(cache.Store(uuid, first, new byte[6000], 10_000, 0));
+
+        // Hold the site gate so Store publishes, then waits before its quota check/eviction.
+        var gate = cache.Site(uuid).Gate;
+        var second = cache.VariantFile(uuid, pathKey, "b", ImageOutputFormat.Webp);
+        Task store;
+        Monitor.Enter(gate);
+        try
+        {
+            store = Task.Run(() => cache.Store(uuid, second, new byte[6000], 10_000, 0));
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && !File.Exists(second))
+                Thread.Sleep(20);
+            Thread.Sleep(100);
+            // A purge frees the first variant while Store is blocked on the gate.
+            File.Delete(first);
+            cache.Site(uuid).Bytes -= 6000;
+            cache.Site(uuid).Files--;
+        }
+        finally
+        {
+            Monitor.Exit(gate);
+        }
+
+        Assert.True(store.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(File.Exists(second), "the variant within quota must not be evicted");
+        Assert.Equal(6000, cache.Site(uuid).Bytes);
     }
 
     [Theory]

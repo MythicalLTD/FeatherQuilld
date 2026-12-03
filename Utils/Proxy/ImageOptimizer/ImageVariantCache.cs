@@ -149,10 +149,12 @@ public sealed class ImageVariantCache
                 state.Bytes += data.Length - previous;
                 if (previous == 0)
                     state.Files++;
+                // Quota check and eviction run under the same gate as publishing, so a concurrent purge that
+                // frees space in between cannot make eviction remove variants that are still within quota.
+                if (state.Bytes > quotaBytes)
+                    EvictLocked(state, space, quotaBytes * 9 / 10);
             }
 
-            if (Site(space).Bytes > quotaBytes)
-                Evict(space, quotaBytes * 9 / 10);
             return true;
         }
         catch
@@ -251,27 +253,30 @@ public sealed class ImageVariantCache
     {
         var state = Site(space);
         lock (state.Gate)
+            return EvictLocked(state, space, targetBytes);
+    }
+
+    private int EvictLocked(SiteState state, Guid space, long targetBytes)
+    {
+        if (state.Bytes <= targetBytes)
+            return 0;
+        var removed = 0;
+        foreach (var fi in EnumerateVariants(space).OrderBy(f => f.LastAccessTimeUtc))
         {
             if (state.Bytes <= targetBytes)
-                return 0;
-            var removed = 0;
-            foreach (var fi in EnumerateVariants(space).OrderBy(f => f.LastAccessTimeUtc))
+                break;
+            try
             {
-                if (state.Bytes <= targetBytes)
-                    break;
-                try
-                {
-                    var len = fi.Length;
-                    fi.Delete();
-                    state.Bytes -= len;
-                    state.Files--;
-                    removed++;
-                }
-                catch { /* skip */ }
+                var len = fi.Length;
+                fi.Delete();
+                state.Bytes -= len;
+                state.Files--;
+                removed++;
             }
-
-            return removed;
+            catch { /* skip */ }
         }
+
+        return removed;
     }
 
     /// <summary>Drop variants (and skip markers) unused for longer than <paramref name="maxAge"/>.</summary>
