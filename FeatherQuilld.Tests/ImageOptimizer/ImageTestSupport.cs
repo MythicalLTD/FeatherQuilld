@@ -162,6 +162,7 @@ internal static class ImageTestSupport
             {
                 Enabled = true,
                 Provider = provider,
+                ConfigPath = Path.Combine(root, "proxy", "generated.conf"),
                 ImageOptimizer = new ImageOptimizerConfig
                 {
                     Port = optimizerPort,

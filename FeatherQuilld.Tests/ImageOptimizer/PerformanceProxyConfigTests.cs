@@ -110,6 +110,55 @@ public class PerformanceProxyConfigTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Caddy_StaticSiteWithWafBlockPage_HasOneHandleErrors_WithImageFallbackFirst()
+    {
+        var config = ImageTestSupport.Config(_root, _optPort, "caddy");
+        using var images = new ImageOptimizerService(config);
+        var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
+        on.WafEnabled = true;
+        on.WafSettings = new WafSettings { Mode = "block" };
+        var mgr = new ReverseProxyManager(config, images: images);
+        mgr.Rebuild([on]);
+        var cfg = mgr.BuildConfig([on]);
+
+        Assert.Equal(1, Count(cfg, "handle_errors {"));
+        var img = cfg.IndexOf("@fq_img_err {", StringComparison.Ordinal);
+        Assert.True(img > 0);
+        var page = cfg.IndexOf("@fq_page", StringComparison.Ordinal);
+        if (page > 0)
+            Assert.True(img < page, "image fallback must run before the WAF block page");
+        if (Caddy() is { } caddy)
+        {
+            var file = Path.Combine(_root, "Caddyfile");
+            File.WriteAllText(file, cfg);
+            var (code, output) = Run(caddy, $"validate --adapter caddyfile --config \"{file}\"");
+            Assert.True(code == 0, output);
+        }
+    }
+
+    [Fact]
+    public void Caddy_CacheControlDefaults_OnlyForSuccessResponses()
+    {
+        var config = ImageTestSupport.Config(_root, _optPort, "caddy");
+        using var images = new ImageOptimizerService(config);
+        var on = ImageTestSupport.Space(Guid.NewGuid(), "on.test", staticCache: true);
+        var mgr = new ReverseProxyManager(config, images: images);
+        var cfg = mgr.BuildConfig([on]);
+        Assert.Contains("intercept @fq_assets {", cfg);
+        Assert.Contains("@fq_ok status 2xx 304", cfg);
+        Assert.DoesNotContain("header @fq_assets ?Cache-Control", cfg);
+    }
+
+    private static int Count(string haystack, string needle)
+    {
+        var n = 0;
+        for (var i = haystack.IndexOf(needle, StringComparison.Ordinal); i >= 0;
+             i = haystack.IndexOf(needle, i + needle.Length, StringComparison.Ordinal))
+            n++;
+        return n;
+    }
+
     internal static (int Code, string Output) Run(string exe, string args)
     {
         var psi = new System.Diagnostics.ProcessStartInfo(exe, args)

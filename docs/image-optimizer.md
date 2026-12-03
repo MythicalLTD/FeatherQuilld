@@ -8,7 +8,7 @@ exactly as before until the panel turns a feature on.
 | Feature | What it does |
 | --- | --- |
 | Image optimization | Converts JPEG/PNG to WebP or AVIF on the fly when the browser's `Accept` header lists them, optionally resizes (`?w=`), and keeps the result in an on-disk cache. |
-| Static cache headers | Adds `Cache-Control` for CSS/JS/fonts/media and images, `immutable` for hashed file names (and `/_next/static/`), optional `no-cache` for HTML. An existing `Cache-Control` from the site's app is never overwritten. |
+| Static cache headers | Adds `Cache-Control` for CSS/JS/fonts/media and images, `immutable` for hashed file names (and `/_next/static/`), optional `no-cache` for HTML. An existing `Cache-Control` from the site's app is never overwritten. Defaults are only added to `2xx`/`304` responses, so error pages are not cached. |
 
 Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (status `supported: false`).
 
@@ -20,6 +20,11 @@ Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (s
 - Static WebSpaces are read from disk. App WebSpaces (PHP, containers, ...) are fetched from the site's own backend, so
   `.htaccess`, authentication and rewrites still apply. Only `200` responses that are shared-cacheable are converted;
   `private`, `no-store`, `Set-Cookie` or `Vary: Cookie` responses are passed through unchanged.
+- Responses whose `Vary` names anything other than `Accept`/`Accept-Encoding` (for example `Accept-Language`) are passed
+  through unchanged; when the origin sends `Accept-Encoding` in `Vary`, it is kept next to `Accept` on the converted response.
+- For app sites the forwarded query string is part of the cache identity, because the backend receives it unchanged and may
+  return a different image. A `304` from the backend that carries a new `Cache-Control` is re-checked; if it no longer
+  allows shared caching, the original is fetched again and relayed untouched.
 - Each proxy -> optimizer request carries a per-site token (HMAC of a node secret and the WebSpace uuid), so one site can
   never ask for another site's files.
 - If the optimizer is unavailable, the request falls back to the site's own backend (app sites) or to the file on disk
@@ -31,7 +36,9 @@ Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (s
   source produces a new variant automatically.
 - `?w=` is snapped to a fixed ladder (320, 480, 640, 768, 1024, 1280, 1536, 1920, 2560, 3840).
 - Per-site byte quota with least-recently-used eviction, time-to-live by last use, and no writes when free disk space is
-  below `min_free_disk_mb`.
+  below `min_free_disk_mb`. Publishing a variant and updating the counters happen under one per-site lock, so a variant is
+  counted once even when several requests store at the same time.
+- "Not worth converting" markers (`.skip`) are limited to 5000 per site; the oldest are removed first.
 
 ## Resource limits
 
@@ -40,6 +47,11 @@ Supported proxy providers: **Caddy** and **nginx**. Traefik sites are skipped (s
 - libvips runs with untrusted loaders blocked and its operation cache off.
 - Each conversion has a timeout; a node-wide concurrency limit; identical concurrent requests share one job; each site has a
   conversions-per-minute limit. When a limit is hit the original image is served.
+- A conversion that hits its timeout stops holding the request, but its concurrency slot (and its in-flight key) is only
+  released when the worker really finishes.
+- Upstream image bodies buffered for conversion share a node-wide memory budget (`max_buffered_source_mb`); when it is used
+  up, further images are streamed to the visitor untouched.
+- Upstream body reads that make no progress for `upstream_idle_timeout_seconds` are aborted.
 
 ## Node configuration (`config.yml`)
 
@@ -57,6 +69,8 @@ system:
       conversions_per_minute: 120
       max_cache_mb_per_site: 4096
       min_free_disk_mb: 1024
+      max_buffered_source_mb: 256
+      upstream_idle_timeout_seconds: 30
 ```
 
 ## Per-WebSpace settings (from the panel, `performance_settings`)

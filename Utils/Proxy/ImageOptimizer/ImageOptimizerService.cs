@@ -39,6 +39,8 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     private readonly ConcurrentDictionary<string, UpstreamMeta> _meta = new();
     private readonly ConcurrentDictionary<string, Lazy<Task<TranscodeResult>>> _inflight = new();
     private readonly SemaphoreSlim _convertGate;
+    private readonly object _bufferGate = new();
+    private long _bufferedBytes;
     private readonly HttpClient _http;
     private readonly ImageVariantCache _cache;
     private WebApplication? _app;
@@ -212,6 +214,41 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
 
     private long MaxSourceBytes(ImageOptimizationSettings images) =>
         Math.Min(images.MaxSourceMb, Math.Max(1, Node.MaxSourceMb)) * 1024L * 1024L;
+
+    private TimeSpan UpstreamIdleTimeout() => TimeSpan.FromSeconds(Math.Clamp(Node.UpstreamIdleTimeoutSeconds, 1, 600));
+
+    /// <summary>Reserves part of the node-wide in-memory budget for buffered source images.</summary>
+    private bool TryReserveBuffer(long bytes)
+    {
+        var budget = Math.Max(1, Node.MaxBufferedSourceMb) * 1024L * 1024L;
+        lock (_bufferGate)
+        {
+            if (_bufferedBytes + bytes > budget)
+                return false;
+            _bufferedBytes += bytes;
+            return true;
+        }
+    }
+
+    private void ReleaseBuffer(long bytes)
+    {
+        lock (_bufferGate)
+            _bufferedBytes = Math.Max(0, _bufferedBytes - bytes);
+    }
+
+    /// <summary>A stalled upstream after the status line was sent: close the connection so the client sees a failure.</summary>
+    private void AbortResponse(HttpContext ctx)
+    {
+        _logger?.Debug(LoggerTypes.Proxy, $"Image optimizer: upstream body stalled for {ctx.Request.Path}");
+        if (!ctx.Response.HasStarted)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status504GatewayTimeout;
+            ctx.Response.ContentLength = 0;
+            return;
+        }
+
+        ctx.Abort();
+    }
 
     private void StartListener()
     {
@@ -485,10 +522,13 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         var path = ctx.Request.Path.Value ?? "/";
         var host = ctx.Request.Host.Host.ToLowerInvariant();
         var pathKey = ImageVariantCache.PathKey(path);
-        var metaKey = $"{space.Uuid:D}|{host}|{path}";
+        // The backend receives the query string unchanged and may vary the image on it (crop, signature), so the
+        // forwarded query is part of the identity; the snapped output width is a separate parameter.
+        var upstreamQuery = ctx.Request.QueryString.HasValue ? ctx.Request.QueryString.Value! : "";
+        var metaKey = $"{space.Uuid:D}|{host}|{path}{upstreamQuery}";
 
         string VariantKey(string validator) =>
-            string.Join('|', "up", host, path, validator, format, width, quality, images.MaxWidth);
+            string.Join('|', "up", host, path, upstreamQuery, validator, format, width, quality, images.MaxWidth);
 
         // Known validator + cached variant → conditional request; a 304 means the cached variant is still right.
         _meta.TryGetValue(metaKey, out var known);
@@ -502,9 +542,27 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
 
         if (response.StatusCode == HttpStatusCode.NotModified && candidate is not null && known is not null)
         {
-            Stats(space.Uuid).Inc(ref Stats(space.Uuid).Hits);
-            await ServeVariantFileAsync(ctx, candidate, format, ImageRequestPolicy.Etag(VariantKey(known.Validator)),
-                known.LastModified, known.CacheControl, "hit").ConfigureAwait(false);
+            // A 304 may carry an updated Cache-Control: honour the current policy, and if reuse is no longer
+            // allowed fetch the original without our conditional validator and relay it untouched.
+            var policyHeaders = MergeNotModifiedHeaders(known.CacheControl, response);
+            var varyFields = VaryFields(response.Headers);
+            if (IsEligibleResponseHeaders(response.Content.Headers, policyHeaders, response.Headers.Contains("Set-Cookie"),
+                    varyFields, MaxSourceBytes(images)))
+            {
+                var cacheControl = response.Headers.CacheControl?.ToString() ?? known.CacheControl;
+                if (!string.Equals(cacheControl, known.CacheControl, StringComparison.Ordinal))
+                    _meta[metaKey] = known with { CacheControl = cacheControl };
+                Stats(space.Uuid).Inc(ref Stats(space.Uuid).Hits);
+                await ServeVariantFileAsync(ctx, candidate, format, ImageRequestPolicy.Etag(VariantKey(known.Validator)),
+                    known.LastModified, cacheControl, "hit", varyFields).ConfigureAwait(false);
+                return;
+            }
+
+            response.Dispose();
+            using var refetch = BuildUpstreamRequest(ctx, space, conversion: true, null);
+            using var fresh = await _http.SendAsync(refetch, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted)
+                .ConfigureAwait(false);
+            await CopyResponseAsync(ctx, fresh, null, "bypass").ConfigureAwait(false);
             return;
         }
 
@@ -515,10 +573,38 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         }
 
         var max = MaxSourceBytes(images);
-        var (body, complete) = await ReadBoundedAsync(response, max, ctx.RequestAborted).ConfigureAwait(false);
-        if (!complete)
+        var expected = response.Content.Headers.ContentLength ?? 0;
+        var reservation = expected > 0 ? expected : max;
+        if (!TryReserveBuffer(reservation))
         {
-            await CopyResponseAsync(ctx, response, body, "bypass").ConfigureAwait(false);
+            await CopyResponseAsync(ctx, response, null, "busy").ConfigureAwait(false);
+            return;
+        }
+
+        byte[] body;
+        bool complete;
+        var idle = UpstreamIdleTimeout();
+        try
+        {
+            try
+            {
+                (body, complete) = await ReadBoundedAsync(response, max, idle, ctx.RequestAborted).ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseBuffer(reservation);
+            }
+
+            if (!complete)
+            {
+                // Chunked body larger than the source limit: relay the prefix and the rest of the stream.
+                await CopyResponseAsync(ctx, response, body, "bypass").ConfigureAwait(false);
+                return;
+            }
+        }
+        catch (TimeoutException)
+        {
+            AbortResponse(ctx);
             return;
         }
 
@@ -538,8 +624,8 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         if (hit is not null)
         {
             Stats(space.Uuid).Inc(ref Stats(space.Uuid).Hits);
-            await ServeVariantFileAsync(ctx, hit, format, etag, meta.LastModified, meta.CacheControl, "hit")
-                .ConfigureAwait(false);
+            await ServeVariantFileAsync(ctx, hit, format, etag, meta.LastModified, meta.CacheControl, "hit",
+                VaryFields(response.Headers)).ConfigureAwait(false);
             return;
         }
 
@@ -566,23 +652,43 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         }
 
         StoreVariant(space, variant, result.Data, body.Length);
-        await ServeVariantBytesAsync(ctx, result.Data, format, etag, meta.LastModified, meta.CacheControl, "miss")
-            .ConfigureAwait(false);
+        await ServeVariantBytesAsync(ctx, result.Data, format, etag, meta.LastModified, meta.CacheControl, "miss",
+            VaryFields(response.Headers)).ConfigureAwait(false);
     }
 
-    private static bool IsEligibleResponse(HttpResponseMessage response, long maxBytes)
+    private static bool IsEligibleResponse(HttpResponseMessage response, long maxBytes) =>
+        IsEligibleResponseHeaders(response.Content.Headers, response.Headers.CacheControl?.ToString(),
+            response.Headers.Contains("Set-Cookie"), VaryFields(response.Headers), maxBytes);
+
+    private static bool IsEligibleResponseHeaders(System.Net.Http.Headers.HttpContentHeaders content, string? cacheControl,
+        bool hasSetCookie, IReadOnlyList<string> varyFields, long maxBytes)
     {
-        var content = response.Content.Headers;
         if (!ImageRequestPolicy.IsEligibleSourceContentType(content.ContentType?.MediaType))
             return false;
         if (content.ContentEncoding.Any(e => !string.Equals(e, "identity", StringComparison.OrdinalIgnoreCase)))
             return false;
         if (content.ContentLength is > 0 && content.ContentLength > maxBytes)
             return false;
-        var vary = string.Join(',', response.Headers.Vary).ToLowerInvariant();
-        var varyBlocks = vary.Contains('*') || vary.Contains("cookie") || vary.Contains("authorization");
-        return ImageRequestPolicy.IsSharedCacheable(response.Headers.CacheControl?.ToString(),
-            response.Headers.Contains("Set-Cookie"), varyBlocks);
+        return ImageRequestPolicy.IsSharedCacheable(cacheControl, hasSetCookie,
+            !ImageRequestPolicy.VaryAllowsConversion(varyFields));
+    }
+
+    private static IReadOnlyList<string> VaryFields(System.Net.Http.Headers.HttpHeaders headers) =>
+        headers.TryGetValues("Vary", out var values)
+            ? values.SelectMany(v => v.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)).ToList()
+            : [];
+
+    /// <summary>Cache-Control of a 304: the 304's own value when it sends one, otherwise the stored one.</summary>
+    private static string? MergeNotModifiedHeaders(string? stored, HttpResponseMessage notModified) =>
+        notModified.Headers.CacheControl?.ToString() ?? stored;
+
+    /// <summary>Adds Accept to a Vary list unless it (or *) is already there; null when nothing changes.</summary>
+    private static string? WithVaryAccept(string? vary)
+    {
+        var fields = (vary ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
+        if (fields.Any(f => f == "*" || string.Equals(f, "Accept", StringComparison.OrdinalIgnoreCase)))
+            return null;
+        return fields.Count == 0 ? "Accept" : string.Join(", ", fields) + ", Accept";
     }
 
     private HttpRequestMessage BuildUpstreamRequest(HttpContext ctx, WebSpace space, bool conversion, UpstreamMeta? conditional)
@@ -633,7 +739,11 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         await CopyResponseAsync(ctx, response, null, status).ConfigureAwait(false);
     }
 
-    private static async Task CopyResponseAsync(HttpContext ctx, HttpResponseMessage response, byte[]? prefix, string status)
+    private Task CopyResponseAsync(HttpContext ctx, HttpResponseMessage response, byte[]? prefix, string status) =>
+        CopyResponseCoreAsync(ctx, response, prefix, status, UpstreamIdleTimeout());
+
+    private static async Task CopyResponseCoreAsync(HttpContext ctx, HttpResponseMessage response, byte[]? prefix, string status,
+        TimeSpan idle)
     {
         var res = ctx.Response;
         res.StatusCode = (int)response.StatusCode;
@@ -658,27 +768,70 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
 
         if (prefix is not null)
             await res.Body.WriteAsync(prefix, ctx.RequestAborted).ConfigureAwait(false);
-        await using var stream = await response.Content.ReadAsStreamAsync(ctx.RequestAborted).ConfigureAwait(false);
-        await stream.CopyToAsync(res.Body, ctx.RequestAborted).ConfigureAwait(false);
+        // The response owner disposes the content stream; here it is only read (it may already hold a prefix).
+        var stream = await response.Content.ReadAsStreamAsync(ctx.RequestAborted).ConfigureAwait(false);
+        try
+        {
+            await CopyWithIdleTimeoutAsync(stream, res.Body, idle, ctx.RequestAborted).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            if (ctx.Response.HasStarted)
+                ctx.Abort();
+            else
+            {
+                ctx.Response.StatusCode = StatusCodes.Status504GatewayTimeout;
+                ctx.Response.ContentLength = 0;
+            }
+        }
     }
 
     private static bool HasVaryToken(string vary, string token) =>
         vary.Split(',', StringSplitOptions.TrimEntries).Any(v => string.Equals(v, token, StringComparison.OrdinalIgnoreCase));
 
     /// <returns>Bytes read; <c>complete</c> is false when the body is larger than <paramref name="max"/>.</returns>
-    private static async Task<(byte[] Body, bool Complete)> ReadBoundedAsync(HttpResponseMessage response, long max, CancellationToken ct)
+    /// <exception cref="TimeoutException">The upstream made no progress for <paramref name="idle"/>.</exception>
+    private static async Task<(byte[] Body, bool Complete)> ReadBoundedAsync(HttpResponseMessage response, long max,
+        TimeSpan idle, CancellationToken ct)
     {
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var ms = new MemoryStream();
         var buffer = new byte[81920];
         while (true)
         {
-            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            var read = await ReadWithIdleTimeoutAsync(stream, buffer, idle, ct).ConfigureAwait(false);
             if (read == 0)
                 return (ms.ToArray(), true);
             ms.Write(buffer, 0, read);
             if (ms.Length > max)
                 return (ms.ToArray(), false);
+        }
+    }
+
+    /// <summary>Reads once; throws <see cref="TimeoutException"/> when no data arrives within <paramref name="idle"/>.</summary>
+    private static async Task<int> ReadWithIdleTimeoutAsync(Stream stream, byte[] buffer, TimeSpan idle, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(idle);
+        try
+        {
+            return await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("upstream body read stalled");
+        }
+    }
+
+    private static async Task CopyWithIdleTimeoutAsync(Stream from, Stream to, TimeSpan idle, CancellationToken ct)
+    {
+        var buffer = new byte[81920];
+        while (true)
+        {
+            var read = await ReadWithIdleTimeoutAsync(from, buffer, idle, ct).ConfigureAwait(false);
+            if (read == 0)
+                return;
+            await to.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
         }
     }
 
@@ -698,23 +851,32 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         {
             if (!await _convertGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false))
                 return new TranscodeResult(TranscodeOutcome.Failed, Error: "busy");
+            var permitOwnedByWorker = false;
             try
             {
                 var timeout = TimeSpan.FromSeconds(Math.Clamp(Node.TimeoutSeconds, 1, 120));
                 var sw = Stopwatch.StartNew();
                 var work = Task.Run(() => ImageTranscoder.Transcode(source, format, quality, maxWidth,
                     Math.Max(1, Node.MaxPixels), timeout));
-                // Hard stop for the request even if the encoder ignores the kill flag.
+                // Hard stop for the request even if the encoder ignores the kill flag. The permit (and the
+                // in-flight key) stay with the worker until it really exits, so a timed-out encode still counts
+                // against MaxConcurrency and identical requests keep sharing it.
                 var finished = await Task.WhenAny(work, Task.Delay(timeout + TimeSpan.FromSeconds(2))).ConfigureAwait(false);
                 if (finished != work)
+                {
+                    permitOwnedByWorker = true;
+                    work.ContinueWith(_ => { _convertGate.Release(); }, TaskScheduler.Default);
                     return new TranscodeResult(TranscodeOutcome.TimedOut);
+                }
+
                 var r = await work.ConfigureAwait(false);
                 _logger?.Debug(LoggerTypes.Proxy, $"Image {format} q={quality} w={maxWidth} {r.Outcome} in {sw.ElapsedMilliseconds} ms");
                 return r;
             }
             finally
             {
-                _convertGate.Release();
+                if (!permitOwnedByWorker)
+                    _convertGate.Release();
             }
         }));
 
@@ -725,7 +887,9 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
         }
         finally
         {
-            _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<TranscodeResult>>>(key, lazy));
+            // Only forget the job once its worker is done; a timed-out worker keeps its key while it runs.
+            _ = lazy.Value.ContinueWith(_ =>
+                _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<TranscodeResult>>>(key, lazy)), TaskScheduler.Default);
         }
     }
 
@@ -786,11 +950,11 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     }
 
     private static void VariantHeaders(HttpContext ctx, ImageOutputFormat format, string etag, DateTime? lastModified,
-        string? cacheControl, string status)
+        string? cacheControl, string status, IReadOnlyList<string>? upstreamVary = null)
     {
         var res = ctx.Response;
         res.Headers[ImageRequestPolicy.StatusHeader] = status;
-        res.Headers.Vary = "Accept";
+        res.Headers.Vary = WithVaryAccept(upstreamVary is null ? null : string.Join(", ", upstreamVary)) ?? "Accept";
         res.Headers.ETag = etag;
         if (lastModified is not null)
             res.Headers.LastModified = lastModified.Value.ToUniversalTime().ToString("R");
@@ -800,9 +964,9 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     }
 
     private static async Task ServeVariantFileAsync(HttpContext ctx, FileInfo file, ImageOutputFormat format, string etag,
-        DateTime? lastModified, string? cacheControl, string status)
+        DateTime? lastModified, string? cacheControl, string status, IReadOnlyList<string>? upstreamVary = null)
     {
-        VariantHeaders(ctx, format, etag, lastModified, cacheControl, status);
+        VariantHeaders(ctx, format, etag, lastModified, cacheControl, status, upstreamVary);
         if (NotModified(ctx, etag, lastModified))
         {
             ctx.Response.StatusCode = StatusCodes.Status304NotModified;
@@ -817,9 +981,9 @@ public sealed class ImageOptimizerService : IHostedService, IDisposable
     }
 
     private static async Task ServeVariantBytesAsync(HttpContext ctx, byte[] data, ImageOutputFormat format, string etag,
-        DateTime? lastModified, string? cacheControl, string status)
+        DateTime? lastModified, string? cacheControl, string status, IReadOnlyList<string>? upstreamVary = null)
     {
-        VariantHeaders(ctx, format, etag, lastModified, cacheControl, status);
+        VariantHeaders(ctx, format, etag, lastModified, cacheControl, status, upstreamVary);
         ctx.Response.ContentLength = data.Length;
         if (HttpMethods.IsHead(ctx.Request.Method))
             return;

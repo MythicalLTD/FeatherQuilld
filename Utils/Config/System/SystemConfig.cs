@@ -149,6 +149,17 @@ public class ImageOptimizerConfig
     /// <summary>Stop writing new cache files when the cache disk has less free space than this.</summary>
     [YamlMember(Alias = "min_free_disk_mb")]
     public int MinFreeDiskMb { get; set; } = 1024;
+
+    /// <summary>
+    /// Node-wide budget (MiB) for image bodies buffered in memory for conversion. When it is used up, further
+    /// upstream images are streamed to the visitor untouched instead of being buffered.
+    /// </summary>
+    [YamlMember(Alias = "max_buffered_source_mb")]
+    public int MaxBufferedSourceMb { get; set; } = 256;
+
+    /// <summary>Upstream body reads that make no progress for this many seconds are aborted (a stalled backend).</summary>
+    [YamlMember(Alias = "upstream_idle_timeout_seconds")]
+    public int UpstreamIdleTimeoutSeconds { get; set; } = 30;
 }
 
 public class DnsConfig

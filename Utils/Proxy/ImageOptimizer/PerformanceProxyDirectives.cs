@@ -33,11 +33,13 @@ public static class PerformanceProxyDirectives
 
         if (perf.StaticCache.Enabled)
         {
+            // Defaults go through `intercept`, so they are only applied to 2xx/304 responses: an error page for a
+            // hashed asset must not be cached for a year. A Cache-Control the site's own app sends is kept (`?`).
             var c = perf.StaticCache;
             if (c.ImmutableHashed)
             {
                 sb.AppendLine($"\t@fq_hashed path_regexp {HashedRe}");
-                sb.AppendLine("\theader @fq_hashed ?Cache-Control \"public, max-age=31536000, immutable\"");
+                AppendCaddyDefaultHeader(sb, "@fq_hashed", "public, max-age=31536000, immutable");
             }
 
             sb.AppendLine("\t@fq_assets {");
@@ -45,19 +47,19 @@ public static class PerformanceProxyDirectives
             if (c.ImmutableHashed)
                 sb.AppendLine($"\t\tnot path_regexp {HashedRe}");
             sb.AppendLine("\t}");
-            sb.AppendLine($"\theader @fq_assets ?Cache-Control \"public, max-age={Seconds(c.AssetsTtl)}\"");
+            AppendCaddyDefaultHeader(sb, "@fq_assets", $"public, max-age={Seconds(c.AssetsTtl)}");
 
             sb.AppendLine("\t@fq_images {");
             sb.AppendLine($"\t\tpath_regexp {ImagesRe}");
             if (c.ImmutableHashed)
                 sb.AppendLine($"\t\tnot path_regexp {HashedRe}");
             sb.AppendLine("\t}");
-            sb.AppendLine($"\theader @fq_images ?Cache-Control \"public, max-age={Seconds(c.ImagesTtl)}\"");
+            AppendCaddyDefaultHeader(sb, "@fq_images", $"public, max-age={Seconds(c.ImagesTtl)}");
 
             if (c.HtmlNoCache)
             {
                 sb.AppendLine($"\t@fq_html path_regexp {HtmlRe}");
-                sb.AppendLine("\theader @fq_html ?Cache-Control \"no-cache\"");
+                AppendCaddyDefaultHeader(sb, "@fq_html", "no-cache");
             }
         }
 
@@ -71,6 +73,16 @@ public static class PerformanceProxyDirectives
             sb.AppendLine("\t}");
             sb.AppendLine("\theader @fq_img_orig +Vary Accept");
         }
+    }
+
+    private static void AppendCaddyDefaultHeader(StringBuilder sb, string matcher, string value)
+    {
+        sb.AppendLine($"\tintercept {matcher} {{");
+        sb.AppendLine("\t\t@fq_ok status 2xx 304");
+        sb.AppendLine("\t\thandle_response @fq_ok {");
+        sb.AppendLine($"\t\t\theader ?Cache-Control \"{value}\"");
+        sb.AppendLine("\t\t}");
+        sb.AppendLine("\t}");
     }
 
     /// <summary>
@@ -102,10 +114,15 @@ public static class PerformanceProxyDirectives
         sb.AppendLine("\t\theader_down -Server");
         sb.AppendLine("\t\theader_down -X-Powered-By");
         sb.AppendLine("\t}");
-        if (backendUpstream is null)
-        {
-            // Static sites have no backend to fall back to: when the optimizer is down, serve the file itself.
-            sb.AppendLine("\thandle_errors {");
+    }
+
+    /// <summary>
+    /// Static sites have no backend to fall back to: when the optimizer is down, serve the file itself. Written into
+    /// the site's single <c>handle_errors</c> block (see <c>CaddyWafBuilder</c>), since a second block would replace
+    /// the first.
+    /// </summary>
+    public static void AppendCaddyImageErrorHandlers(StringBuilder sb)
+    {
             sb.AppendLine("\t\t@fq_img_err {");
             sb.AppendLine("\t\t\texpression `{http.error.status_code} in [502, 503, 504]`");
             sb.AppendLine("\t\t\tmethod GET HEAD");
@@ -119,9 +136,7 @@ public static class PerformanceProxyDirectives
             sb.AppendLine("\t\t\t\tstatus 200");
             sb.AppendLine("\t\t\t}");
             sb.AppendLine("\t\t}");
-            sb.AppendLine("\t}");
         }
-    }
 
     // ---- nginx --------------------------------------------------------------------------------------------------
 

@@ -27,6 +27,9 @@ public sealed class ReverseProxyManager
     /// <summary>Whether the Roundcube container runs. A seam so tests need no Docker.</summary>
     internal Func<bool> WebmailRunning { get; set; }
 
+    /// <summary>Tests set this to false so config writes never reload a proxy running on the host.</summary>
+    internal bool ReloadEnabled { get; set; } = true;
+
     public ReverseProxyManager(
         AppConfig config,
         AppLogger? logger = null,
@@ -358,7 +361,7 @@ public sealed class ReverseProxyManager
                     sb.AppendLine($"\ttls {space.AcmeEmail.Trim()}");
                 }
 
-                AppendCaddyWaf(sb, space, routes.Select(r => r.Domain).ToList());
+                AppendCaddyWaf(sb, space, routes.Select(r => r.Domain).ToList(), ImagesRouted(space));
                 AppendCaddyBandwidthQuota(sb, space);
 
                 var accessLog = ProxyAccessLogs.AccessLogPath(_config.System.RootDirectory, space.Uuid, route.Domain);
@@ -1091,15 +1094,39 @@ public sealed class ReverseProxyManager
         sb.AppendLine("\trespond \"Bandwidth quota exceeded\" 503");
     }
 
-    private void AppendCaddyWaf(StringBuilder sb, WebSpace space, IReadOnlyList<string> domains)
+    private void AppendCaddyWaf(StringBuilder sb, WebSpace space, IReadOnlyList<string> domains, bool imagesRouted = false)
     {
+        string? imageErrors = null;
+        if (imagesRouted && space.BackendPort <= 0)
+        {
+            var extra = new StringBuilder();
+            PerformanceProxyDirectives.AppendCaddyImageErrorHandlers(extra);
+            imageErrors = extra.ToString();
+        }
+
         if (!space.WafEnabled)
+        {
+            if (imageErrors is not null)
+            {
+                sb.AppendLine("\thandle_errors {");
+                sb.Append(imageErrors);
+                sb.AppendLine("\t}");
+            }
+
             return;
+        }
 
         if (space.WafSettings is not null)
         {
-            CaddyWafBuilder.Append(sb, space, domains, _config.System.RootDirectory);
+            CaddyWafBuilder.Append(sb, space, domains, _config.System.RootDirectory, imageErrors);
             return;
+        }
+
+        if (imageErrors is not null)
+        {
+            sb.AppendLine("\thandle_errors {");
+            sb.Append(imageErrors);
+            sb.AppendLine("\t}");
         }
 
         sb.AppendLine("\theader {");
@@ -1235,6 +1262,9 @@ public sealed class ReverseProxyManager
 
     private void TryReload()
     {
+        if (!ReloadEnabled)
+            return;
+
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try

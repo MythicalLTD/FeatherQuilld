@@ -14,6 +14,9 @@ public sealed class ImageVariantCache
     private readonly ConcurrentDictionary<Guid, SiteState> _sites = new();
     private static readonly TimeSpan TouchInterval = TimeSpan.FromHours(1);
 
+    /// <summary>Upper bound on negative ("not worth converting") markers per site.</summary>
+    public const int MaxSkipMarkersPerSite = 5000;
+
     public ImageVariantCache(string root)
     {
         _root = Path.GetFullPath(root);
@@ -26,7 +29,8 @@ public sealed class ImageVariantCache
         public long Bytes;
         public long Files;
         public bool Scanned;
-        public int Rescans;
+        /// <summary>Skip markers (.skip) on disk for this site; bounded by <see cref="MaxSkipMarkersPerSite"/>.</summary>
+        public long Skips;
         public readonly object Gate = new();
     }
 
@@ -71,15 +75,48 @@ public sealed class ImageVariantCache
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(skipFile)!);
-            File.WriteAllBytes(skipFile, []);
+            var state = _sites.GetOrAdd(space, _ => new SiteState());
+            lock (state.Gate)
+            {
+                if (!state.Scanned)
+                    ScanLocked(space, state);
+                var existed = File.Exists(skipFile);
+                Directory.CreateDirectory(Path.GetDirectoryName(skipFile)!);
+                File.WriteAllBytes(skipFile, []);
+                if (!existed)
+                    state.Skips++;
+                if (state.Skips > MaxSkipMarkersPerSite)
+                    TrimSkipsLocked(space, state);
+            }
         }
         catch { /* best effort */ }
     }
 
-    /// <summary>Atomic write (temp file + rename), then enforce the site quota.</summary>
+    /// <summary>Drop the oldest skip markers until the site is back under the marker limit.</summary>
+    private void TrimSkipsLocked(Guid space, SiteState state)
+    {
+        var target = MaxSkipMarkersPerSite * 9 / 10;
+        foreach (var fi in EnumerateSiteFiles(space).Where(f => f.Extension == ".skip")
+                     .OrderBy(f => f.LastWriteTimeUtc))
+        {
+            if (state.Skips <= target)
+                break;
+            try
+            {
+                fi.Delete();
+                state.Skips--;
+            }
+            catch { /* skip */ }
+        }
+    }
+
+    /// <summary>
+    /// Atomic write (temp file + rename), then enforce the site quota. The temp file is written outside the site
+    /// gate; publishing it and updating the counters happen under one gate, so a file is never counted twice.
+    /// </summary>
     public bool Store(Guid space, string file, byte[] data, long quotaBytes, long minFreeBytes)
     {
+        var tmp = "";
         try
         {
             var dir = Path.GetDirectoryName(file)!;
@@ -87,23 +124,21 @@ public sealed class ImageVariantCache
             if (minFreeBytes > 0 && FreeBytes(dir) < minFreeBytes + data.Length)
                 return false;
 
-            var tmp = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".tmp");
+            tmp = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".tmp");
             File.WriteAllBytes(tmp, data);
-            long previous = 0;
-            if (File.Exists(file))
-                previous = new FileInfo(file).Length;
-            File.Move(tmp, file, overwrite: true);
 
             var state = _sites.GetOrAdd(space, _ => new SiteState());
             lock (state.Gate)
             {
-                var before = state.Rescans;
                 if (!state.Scanned)
                     ScanLocked(space, state);
-                // A rescan already includes the file just written; only count it when the counters were live.
-                if (before == state.Rescans)
-                    state.Bytes += data.Length - previous;
-                if (before == state.Rescans && previous == 0)
+                long previous = 0;
+                if (File.Exists(file))
+                    previous = new FileInfo(file).Length;
+                File.Move(tmp, file, overwrite: true);
+                tmp = "";
+                state.Bytes += data.Length - previous;
+                if (previous == 0)
                     state.Files++;
             }
 
@@ -115,8 +150,14 @@ public sealed class ImageVariantCache
         {
             return false;
         }
+        finally
+        {
+            if (tmp.Length > 0)
+            {
+                try { File.Delete(tmp); } catch { /* ignore */ }
+            }
+        }
     }
-
     public SiteState Site(Guid space)
     {
         var state = _sites.GetOrAdd(space, _ => new SiteState());
@@ -134,17 +175,44 @@ public sealed class ImageVariantCache
 
     private void ScanLocked(Guid space, SiteState state)
     {
-        long bytes = 0, files = 0;
-        foreach (var fi in EnumerateVariants(space))
+        long bytes = 0, files = 0, skips = 0;
+        foreach (var fi in EnumerateSiteFiles(space))
         {
-            bytes += fi.Length;
-            files++;
+            if (fi.Extension is ".webp" or ".avif")
+            {
+                bytes += fi.Length;
+                files++;
+            }
+            else if (fi.Extension == ".skip")
+            {
+                skips++;
+            }
         }
 
         state.Bytes = bytes;
         state.Files = files;
+        state.Skips = skips;
         state.Scanned = true;
-        state.Rescans++;
+    }
+
+    private IEnumerable<FileInfo> EnumerateSiteFiles(Guid space)
+    {
+        var dir = new DirectoryInfo(SiteDir(space));
+        if (!dir.Exists)
+            return [];
+        try
+        {
+            return dir.EnumerateFiles("*", new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+            }).ToList();
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private IEnumerable<FileInfo> EnumerateVariants(Guid space)
@@ -248,30 +316,36 @@ public sealed class ImageVariantCache
     public int Purge(Guid space, IReadOnlyCollection<string>? paths = null)
     {
         var removed = 0;
-        try
+        var state = _sites.GetOrAdd(space, _ => new SiteState());
+        lock (state.Gate)
         {
-            if (paths is null || paths.Count == 0)
+            try
             {
-                var dir = SiteDir(space);
-                if (Directory.Exists(dir))
+                if (paths is null || paths.Count == 0)
                 {
-                    removed = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count();
-                    Directory.Delete(dir, recursive: true);
+                    var dir = SiteDir(space);
+                    if (Directory.Exists(dir))
+                    {
+                        removed = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count();
+                        Directory.Delete(dir, recursive: true);
+                    }
+                }
+                else
+                {
+                    foreach (var path in paths)
+                    {
+                        var pd = PathDir(space, PathKey(path));
+                        if (!Directory.Exists(pd))
+                            continue;
+                        removed += Directory.EnumerateFiles(pd).Count();
+                        Directory.Delete(pd, recursive: true);
+                    }
                 }
             }
-            else
-            {
-                foreach (var path in paths)
-                {
-                    var pd = PathDir(space, PathKey(path));
-                    if (!Directory.Exists(pd))
-                        continue;
-                    removed += Directory.EnumerateFiles(pd).Count();
-                    Directory.Delete(pd, recursive: true);
-                }
-            }
+            catch { /* best effort, counters are rescanned below */ }
+
+            state.Scanned = false;
         }
-        catch { /* best effort, counters are rescanned below */ }
 
         _sites.TryRemove(space, out _);
         return removed;

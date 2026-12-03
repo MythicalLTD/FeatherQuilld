@@ -193,6 +193,15 @@ public static partial class ImageRequestPolicy
         return !cc.Contains("private") && !cc.Contains("no-store");
     }
 
+    /// <summary>
+    /// The optimizer answers with <c>Vary: Accept</c> (plus Accept-Encoding when the proxy adds it). A response that
+    /// the origin selects on anything else (Accept-Language, User-Agent, ...) is relayed untouched.
+    /// </summary>
+    public static bool VaryAllowsConversion(IEnumerable<string> varyFields) =>
+        varyFields.All(v => v.Length == 0
+                           || string.Equals(v, "Accept", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(v, "Accept-Encoding", StringComparison.OrdinalIgnoreCase));
+
     public static string Hash(string value)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
