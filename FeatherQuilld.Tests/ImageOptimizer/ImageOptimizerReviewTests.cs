@@ -152,7 +152,39 @@ public class ImageOptimizerReviewTests : IDisposable
             var token = svc.SiteToken(uuid);
             var r = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
             Assert.Equal("image/webp", r.Content.Headers.ContentType?.MediaType);
-            var vary = string.Join(", ", r.Headers.Vary);
+            var vary = r.Headers.Vary.Select(v => v.Trim()).ToList();
+            Assert.Contains("Accept-Encoding", vary);
+            Assert.Contains("Accept", vary);
+        }
+    }
+
+    [Fact]
+    public async Task Upstream_ConditionalHit_KeepsStoredVary_When304OmitsIt()
+    {
+        var uuid = Guid.NewGuid();
+        var jpeg = ImageTestSupport.Jpeg(1400, 900);
+        using var backend = new ImageTestSupport.FakeBackend((path, inm) =>
+        {
+            var headers = new Dictionary<string, string> { ["ETag"] = "\"v1\"" };
+            if (inm == "\"v1\"")
+                return (304, "", headers, Array.Empty<byte>());
+            headers["Vary"] = "Accept, Accept-Encoding";
+            return (200, "image/jpeg", headers, jpeg);
+        });
+
+        var space = ImageTestSupport.Space(uuid, "app.test", backend.Port);
+        var svc = new ImageOptimizerService(ImageTestSupport.Config(_root, _optPort));
+        await svc.StartAsync(CancellationToken.None);
+        svc.Sync([space]);
+        using (svc)
+        {
+            using var http = new HttpClient();
+            var token = svc.SiteToken(uuid);
+            var first = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("miss", Status(first));
+            var second = await http.SendAsync(ImageTestSupport.Get(_optPort, "/p.jpg", uuid, token, "app.test", "image/webp"));
+            Assert.Equal("hit", Status(second));
+            var vary = second.Headers.Vary.Select(v => v.Trim()).ToList();
             Assert.Contains("Accept-Encoding", vary);
             Assert.Contains("Accept", vary);
         }
