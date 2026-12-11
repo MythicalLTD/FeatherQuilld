@@ -353,7 +353,7 @@ public sealed class WebSpacesController : ControllerBase
     /// <c>{"event":"send command","args":["&lt;line&gt;"]}</c>.
     /// </summary>
     [AllowAnonymous]
-    [HttpGet("{uuid:guid}/ws")]
+    [HttpWebSocket("{uuid:guid}/ws")]
     public async Task ConsoleWs(Guid uuid, CancellationToken cancellationToken)
     {
         if (!HttpContext.WebSockets.IsWebSocketRequest)
