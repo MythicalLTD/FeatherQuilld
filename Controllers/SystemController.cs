@@ -235,7 +235,7 @@ public sealed class SystemController : ApiControllerBase
 
     /// <summary>Live package install/remove output (bearer via Authorization header or <c>?token=</c>).</summary>
     [Authorize]
-    [HttpGet("packages/ws")]
+    [HttpWebSocket("packages/ws")]
     public async Task PackageWs(
         [FromServices] SystemPackageWsHub wsHub,
         CancellationToken cancellationToken)
