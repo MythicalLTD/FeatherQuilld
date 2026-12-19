@@ -16,19 +16,22 @@ internal sealed class PanelFtpMembershipProvider : IMembershipProvider
     private readonly IPanelClient _panel;
     private readonly AppLogger? _logger;
     private readonly IEventBus _events;
+    private readonly WebSpaceUserAccessService? _access;
 
     public PanelFtpMembershipProvider(
         FtpConfig config,
         WebSpaceStore spaces,
         IPanelClient panel,
         AppLogger? logger = null,
-        IEventBus? events = null)
+        IEventBus? events = null,
+        WebSpaceUserAccessService? access = null)
     {
         _config = config;
         _spaces = spaces;
         _panel = panel;
         _logger = logger;
         _events = events.OrNoOp();
+        _access = access;
     }
 
     public Task<MemberValidationResult> ValidateUserAsync(string username, string password) =>
@@ -63,7 +66,11 @@ internal sealed class PanelFtpMembershipProvider : IMembershipProvider
         };
 
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, "panel"));
-        FtpSessionStore.Set(username, new FtpSessionContext(auth.RootPath, auth.IsReadOnly, webSpaceUuid));
+        FtpSessionStore.Set(username, new FtpSessionContext(
+            auth.RootPath,
+            auth.IsReadOnly,
+            webSpaceUuid,
+            _access?.GetSessionToken(auth.User, auth.Server) ?? CancellationToken.None));
         _logger?.Info(LoggerTypes.Application, $"FTP auth ok user={username} webspace={auth.Server}");
         return new MemberValidationResult(MemberValidationStatus.AuthenticatedUser, principal);
     }

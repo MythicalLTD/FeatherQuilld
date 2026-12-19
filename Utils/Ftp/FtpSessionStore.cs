@@ -2,7 +2,11 @@ using System.Collections.Concurrent;
 
 namespace FeatherQuilld.Utils.Ftp;
 
-internal sealed record FtpSessionContext(string RootPath, bool ReadOnly, Guid WebSpaceUuid = default);
+internal sealed record FtpSessionContext(
+    string RootPath,
+    bool ReadOnly,
+    Guid WebSpaceUuid = default,
+    CancellationToken Revoked = default);
 
 internal static class FtpSessionStore
 {

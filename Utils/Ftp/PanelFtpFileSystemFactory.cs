@@ -29,10 +29,109 @@ internal sealed class PanelFtpFileSystemFactory : IFileSystemClassFactory
         var username = accountInformation.FtpUser.Identity?.Name ?? string.Empty;
         if (!FtpSessionStore.TryGet(username, out var session))
             return fs;
-        if (session.ReadOnly)
-            return new ReadOnlyUnixFileSystem(fs);
-        return new EventedUnixFileSystem(fs, session.WebSpaceUuid, _events);
+        fs = session.ReadOnly
+            ? new ReadOnlyUnixFileSystem(fs)
+            : new EventedUnixFileSystem(fs, session.WebSpaceUuid, _events);
+        return session.Revoked.CanBeCanceled ? new RevocableUnixFileSystem(fs, session.Revoked) : fs;
     }
+}
+
+/// <summary>
+/// Refuses everything once the user's access changed, and stops a running upload. The FTP
+/// library offers no link from a login to its connection, so the files are closed off instead.
+/// </summary>
+internal sealed class RevocableUnixFileSystem : IUnixFileSystem
+{
+    private readonly IUnixFileSystem _inner;
+    private readonly CancellationToken _revoked;
+
+    public RevocableUnixFileSystem(IUnixFileSystem inner, CancellationToken revoked)
+    {
+        _inner = inner;
+        _revoked = revoked;
+    }
+
+    private async Task<T> Run<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken)
+    {
+        if (_revoked.IsCancellationRequested)
+            throw new UnauthorizedAccessException("Your access changed. Please log in again.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _revoked);
+        return await action(linked.Token).ConfigureAwait(false);
+    }
+
+    public bool SupportsAppend => _inner.SupportsAppend;
+
+    public bool SupportsNonEmptyDirectoryDelete => _inner.SupportsNonEmptyDirectoryDelete;
+
+    public StringComparer FileSystemEntryComparer => _inner.FileSystemEntryComparer;
+
+    public IUnixDirectoryEntry Root => _inner.Root;
+
+    public Task<IReadOnlyList<IUnixFileSystemEntry>> GetEntriesAsync(
+        IUnixDirectoryEntry directoryEntry,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.GetEntriesAsync(directoryEntry, ct), cancellationToken);
+
+    public Task<IUnixFileSystemEntry?> GetEntryByNameAsync(
+        IUnixDirectoryEntry directoryEntry,
+        string name,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.GetEntryByNameAsync(directoryEntry, name, ct), cancellationToken);
+
+    public Task<IUnixFileSystemEntry> MoveAsync(
+        IUnixDirectoryEntry parent,
+        IUnixFileSystemEntry source,
+        IUnixDirectoryEntry target,
+        string fileName,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.MoveAsync(parent, source, target, fileName, ct), cancellationToken);
+
+    public Task UnlinkAsync(IUnixFileSystemEntry entry, CancellationToken cancellationToken) =>
+        Run(async ct =>
+        {
+            await _inner.UnlinkAsync(entry, ct).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
+    public Task<IUnixDirectoryEntry> CreateDirectoryAsync(
+        IUnixDirectoryEntry parent,
+        string name,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.CreateDirectoryAsync(parent, name, ct), cancellationToken);
+
+    public Task<Stream> OpenReadAsync(
+        IUnixFileEntry fileEntry,
+        long startPosition,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.OpenReadAsync(fileEntry, startPosition, ct), cancellationToken);
+
+    public Task<IBackgroundTransfer?> AppendAsync(
+        IUnixFileEntry fileEntry,
+        long? startPosition,
+        Stream content,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.AppendAsync(fileEntry, startPosition, content, ct), cancellationToken);
+
+    public Task<IBackgroundTransfer?> CreateAsync(
+        IUnixDirectoryEntry parent,
+        string name,
+        Stream content,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.CreateAsync(parent, name, content, ct), cancellationToken);
+
+    public Task<IBackgroundTransfer?> ReplaceAsync(
+        IUnixFileEntry fileEntry,
+        Stream content,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.ReplaceAsync(fileEntry, content, ct), cancellationToken);
+
+    public Task<IUnixFileSystemEntry> SetMacTimeAsync(
+        IUnixFileSystemEntry entry,
+        DateTimeOffset? modify,
+        DateTimeOffset? access,
+        DateTimeOffset? create,
+        CancellationToken cancellationToken) =>
+        Run(ct => _inner.SetMacTimeAsync(entry, modify, access, create, ct), cancellationToken);
 }
 
 internal sealed class EventedUnixFileSystem : IUnixFileSystem

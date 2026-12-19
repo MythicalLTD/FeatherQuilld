@@ -33,6 +33,7 @@ public sealed class SftpHostedService : IHostedService, IDisposable
     private readonly IPanelClient _panel;
     private readonly AppLogger? _logger;
     private readonly IEventBus _events;
+    private readonly WebSpaceUserAccessService? _access;
     private readonly ConcurrentDictionary<string, SftpAuthResult> _authBySession = new();
 
     private readonly SftpAuthAttemptLimiter _attemptLimiter = new();
@@ -55,13 +56,15 @@ public sealed class SftpHostedService : IHostedService, IDisposable
         WebSpaceStore spaces,
         IPanelClient panel,
         AppLogger? logger = null,
-        IEventBus? events = null)
+        IEventBus? events = null,
+        WebSpaceUserAccessService? access = null)
     {
         _config = config;
         _spaces = spaces;
         _panel = panel;
         _logger = logger;
         _events = events.OrNoOp();
+        _access = access;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -277,6 +280,10 @@ public sealed class SftpHostedService : IHostedService, IDisposable
             if (connection.State != ConnectionState.Connected)
                 return;
 
+            using var revoked = TryGetEmbeddedAuth(connection, out var auth)
+                ? auth.Revoked.Register(() => _ = DisconnectEmbeddedAsync(connection))
+                : default;
+
             try
             {
                 if (connection.User?.Properties is not null
@@ -323,6 +330,11 @@ public sealed class SftpHostedService : IHostedService, IDisposable
             }
             catch { /* ignore */ }
         }
+    }
+
+    private static async Task DisconnectEmbeddedAsync(SshConnection connection)
+    {
+        try { await connection.DisconnectAsync(message: "Access changed").ConfigureAwait(false); } catch { /* already gone */ }
     }
 
     private ValueTask<bool> HandleEmbeddedChannelRequestAsync(
@@ -372,13 +384,15 @@ public sealed class SftpHostedService : IHostedService, IDisposable
             await using var transport = new EmbeddedSshTransportChannel(channel);
             var sessionEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             transport.Closed += (_, _) => sessionEnded.TrySetResult();
-            _ = OpenSession(transport, auth, auth.User);
+            var session = OpenSession(transport, auth, auth.User);
+            using var revoked = auth.Revoked.Register(session.Dispose);
             _logger?.Debug(LoggerTypes.Application, $"SFTP subsystem attached root={auth.RootPath}");
 
             // Start after OpenSession so INIT isn't dropped before DataReceived is hooked.
             transport.Start();
 
-            while (!ct.IsCancellationRequested && !channel.IsClosed && !sessionEnded.Task.IsCompleted)
+            while (!ct.IsCancellationRequested && !auth.Revoked.IsCancellationRequested
+                   && !channel.IsClosed && !sessionEnded.Task.IsCompleted)
                 await Task.Delay(250, ct).ConfigureAwait(false);
 
             try { await channel.CloseAsync(CancellationToken.None).ConfigureAwait(false); } catch { /* ignore */ }
@@ -488,6 +502,13 @@ public sealed class SftpHostedService : IHostedService, IDisposable
             var id = Convert.ToHexString(e.Session.SessionId ?? []);
             _authBySession[id] = result;
             e.Result = true;
+
+            var session = e.Session;
+            var revoked = result.Revoked.Register(() =>
+            {
+                try { session.Disconnect(); } catch { /* already gone */ }
+            });
+            session.Disconnected += (_, _) => revoked.Dispose();
             _logger?.Info(LoggerTypes.Application,
                 $"SFTP auth ok user={e.Username} webspace={result.Server}");
         }
@@ -522,7 +543,9 @@ public sealed class SftpHostedService : IHostedService, IDisposable
         Directory.CreateDirectory(auth.RootPath);
         try
         {
-            _ = OpenSession(e.Channel, auth, e.AttachedUserauthArgs?.Username);
+            var sftp = OpenSession(e.Channel, auth, e.AttachedUserauthArgs?.Username);
+            var revoked = auth.Revoked.Register(sftp.Dispose);
+            session!.Disconnected += (_, _) => revoked.Dispose();
             _logger?.Debug(LoggerTypes.Application, $"SFTP subsystem attached root={auth.RootPath}");
         }
         catch (Exception ex)
@@ -556,7 +579,10 @@ public sealed class SftpHostedService : IHostedService, IDisposable
 
     private SftpAuthResult? AuthenticateCore(string authMethod, string username, string password, string? publicKey)
     {
-        return WebSpaceAccessRoot.Resolve(_panel, _spaces, authMethod, username, password, publicKey, _logger);
+        var result = WebSpaceAccessRoot.Resolve(_panel, _spaces, authMethod, username, password, publicKey, _logger);
+        if (result is not null && _access is not null)
+            result.Revoked = _access.GetSessionToken(result.User, result.Server);
+        return result;
     }
 
     private RootedSftpSession OpenSession(object channelOrTransport, SftpAuthResult auth, string? username)
@@ -711,12 +737,15 @@ public sealed class SftpAuthResult
     [JsonPropertyName("root")]
     public string? RelativeRoot { get; set; }
 
+    /// <summary>Cancelled when the user's access changes and this login no longer counts.</summary>
+    [JsonIgnore]
+    public CancellationToken Revoked { get; set; }
+
     [JsonIgnore]
     public bool IsReadOnly =>
-        Permissions.Count > 0
-        && !Permissions.Any(p =>
+        !Permissions.Any(p =>
             p.Contains("write", StringComparison.OrdinalIgnoreCase)
             || p.Contains("file.create", StringComparison.OrdinalIgnoreCase)
             || p.Contains("file.update", StringComparison.OrdinalIgnoreCase)
-            || p is "*" or "admin" or "websocket.connect");
+            || p is "*" or "admin");
 }

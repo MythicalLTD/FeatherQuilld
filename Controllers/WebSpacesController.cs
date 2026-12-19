@@ -50,6 +50,12 @@ public sealed class WebSpacesController : ControllerBase
     public ActionResult<IReadOnlyList<WebSpaceResponse>> List() =>
         Ok(_spaces.List().Select(_spaces.ToResponse).ToList());
 
+    /// <summary>Latest background health check of every WebSpace, for the panel's uptime monitoring.</summary>
+    [HttpGet("health")]
+    [ProducesResponseType(typeof(IReadOnlyList<WebSpaceHealthEntry>), StatusCodes.Status200OK)]
+    public ActionResult<IReadOnlyList<WebSpaceHealthEntry>> Health([FromServices] WebSpaceHealthMonitor monitor) =>
+        Ok(monitor.Latest);
+
     [HttpGet("{uuid:guid}")]
     [ProducesResponseType(typeof(WebSpaceResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

@@ -1631,16 +1631,20 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
         switch (normalized)
         {
             case "start":
+                space.ExpectedState = WebSpaceState.Running;
                 EnsureBackendPort(space);
                 _runtime.StartAsync(space, fsPath, space.Startup).GetAwaiter().GetResult();
                 break;
             case "stop":
+                space.ExpectedState = WebSpaceState.Stopped;
                 _runtime.StopAsync(space, kill: false).GetAwaiter().GetResult();
                 break;
             case "kill":
+                space.ExpectedState = WebSpaceState.Stopped;
                 _runtime.StopAsync(space, kill: true).GetAwaiter().GetResult();
                 break;
             case "restart":
+                space.ExpectedState = WebSpaceState.Running;
                 EnsureBackendPort(space);
                 _runtime.RestartAsync(space, fsPath, space.Startup).GetAwaiter().GetResult();
                 break;
@@ -1946,6 +1950,9 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
 
                 if (string.IsNullOrWhiteSpace(space.State))
                     space.State = space.Runtime == "static" ? WebSpaceState.Running : WebSpaceState.Stopped;
+
+                // Sites saved before this field existed: what they were doing is what was wanted.
+                space.ExpectedState ??= space.State;
 
                 _spaces[space.Uuid] = space;
                 if (metaPath.EndsWith("site.json", StringComparison.Ordinal))

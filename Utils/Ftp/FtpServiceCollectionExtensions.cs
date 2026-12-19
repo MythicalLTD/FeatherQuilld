@@ -31,7 +31,8 @@ public static class FtpServiceCollectionExtensions
                 sp.GetRequiredService<WebSpaceStore>(),
                 sp.GetRequiredService<IPanelClient>(),
                 logger,
-                sp.GetService<FeatherQuilld.Plugins.Events.IEventBus>()));
+                sp.GetService<FeatherQuilld.Plugins.Events.IEventBus>(),
+                sp.GetService<WebSpaceUserAccessService>()));
         services.AddSingleton<IAccountDirectoryQuery, PanelFtpAccountDirectoryQuery>();
         services.AddSingleton<IFileSystemClassFactory, PanelFtpFileSystemFactory>();
 

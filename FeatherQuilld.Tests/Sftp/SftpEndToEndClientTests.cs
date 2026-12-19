@@ -137,6 +137,76 @@ public sealed class SftpEndToEndClientTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("ssh-ed25519", true)]
+    [InlineData("ssh-ed25519", false)]
+    [InlineData("ssh-rsa", true)]
+    [InlineData("ssh-rsa", false)]
+    public async Task AccessChange_EndsOpenSession(string keyAlgorithm, bool removed)
+    {
+        if (!OpenSshAvailable())
+            return; // environment without the OpenSSH client (slim container) — CI runs this for real
+
+        _config.Sftp.KeyAlgorithm = keyAlgorithm;
+        var webspaceUuid = Guid.NewGuid();
+        var user = Guid.NewGuid();
+        var dataPath = Path.Combine(_config.System.Data, webspaceUuid.ToString());
+        Directory.CreateDirectory(dataPath);
+
+        var panel = new E2ePanel(webspaceUuid, acceptKey: true, acceptPassword: false, correctPassword: null, user);
+        var store = CreateStore(panel);
+        store.CreateFromPanel(new CreateWebSpaceRequest
+        {
+            Uuid = webspaceUuid,
+            SkipScripts = true,
+            StartOnCompletion = false,
+        });
+
+        var access = new WebSpaceUserAccessService();
+        var service = new SftpHostedService(_config, store, panel, _logger, access: access);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            // The client creates "started", then sits in a local sleep with the session open.
+            var key = await GenerateClientKeyAsync();
+            var batch = Path.Combine(_root, "batch.txt");
+            await File.WriteAllTextAsync(batch, "mkdir started\n!sleep 4\nmkdir after\nbye\n");
+            var client = RunSftpAsync(key, batch, TimeSpan.FromSeconds(30));
+
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (Directory.GetDirectories(dataPath, "started", SearchOption.AllDirectories).Length == 0
+                   && DateTime.UtcNow < deadline && !client.IsCompleted)
+                await Task.Delay(50);
+            if (Directory.GetDirectories(dataPath, "started", SearchOption.AllDirectories).Length == 0)
+            {
+                var early = await client;
+                Assert.Fail($"session never started. stdout: {early.StdOut} stderr: {early.StdErr}\n{LogTail()}");
+            }
+
+            if (removed)
+                access.Deauthorize(user, [webspaceUuid]);
+            else
+                access.SetPermissions(user, webspaceUuid, ["file.read", "file.sftp"]);
+
+            var (exitCode, stdout, stderr, timedOut) = await client;
+            Assert.False(timedOut, $"sftp hung. stdout: {stdout} stderr: {stderr}\n{LogTail()}");
+            Assert.NotEqual(0, exitCode);
+            Assert.Empty(Directory.GetDirectories(dataPath, "after", SearchOption.AllDirectories));
+
+            // A new login works again and is not affected by the old cutoff.
+            await File.WriteAllTextAsync(batch, "ls\nbye\n");
+            // Only the listing counts: the RSA backend does not close the connection after "bye".
+            (_, stdout, stderr, _) = await RunSftpAsync(
+                key, batch, TimeSpan.FromSeconds(keyAlgorithm == "ssh-rsa" ? 5 : 30));
+            Assert.True(stdout.Contains("started"), $"new login failed. stdout: {stdout} stderr: {stderr}\n{LogTail()}");
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+            service.Dispose();
+        }
+    }
+
     [Fact]
     public async Task ScriptLogin_DisconnectsCleanlyAndQuickly()
     {
@@ -197,7 +267,7 @@ public sealed class SftpEndToEndClientTests : IDisposable
         var psi = new ProcessStartInfo
         {
             FileName = "ssh-keygen",
-            ArgumentList = { "-t", "ed25519", "-N", "", "-f", keyPath, "-q" },
+            ArgumentList = { "-t", _config.Sftp.KeyAlgorithm == "ssh-rsa" ? "rsa" : "ed25519", "-N", "", "-f", keyPath, "-q" },
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -230,6 +300,14 @@ public sealed class SftpEndToEndClientTests : IDisposable
         psi.ArgumentList.Add("-oUserKnownHostsFile=/dev/null");
         psi.ArgumentList.Add("-oIdentitiesOnly=yes");
         psi.ArgumentList.Add("-oConnectionAttempts=1");
+        if (_config.Sftp.KeyAlgorithm == "ssh-rsa")
+        {
+            // The RSA backend only speaks algorithms that current OpenSSH turns off by default.
+            psi.ArgumentList.Add("-oKexAlgorithms=+diffie-hellman-group14-sha1");
+            psi.ArgumentList.Add("-oHostKeyAlgorithms=+ssh-rsa");
+            psi.ArgumentList.Add("-oPubkeyAcceptedAlgorithms=+ssh-rsa");
+            psi.ArgumentList.Add("-oMACs=+hmac-sha1");
+        }
         psi.ArgumentList.Add("tester@127.0.0.1");
 
         using var proc = Process.Start(psi)
@@ -295,13 +373,15 @@ public sealed class SftpEndToEndClientTests : IDisposable
         private readonly bool _acceptKey;
         private readonly bool _acceptPassword;
         private readonly string? _correctPassword;
+        private readonly Guid? _user;
 
-        public E2ePanel(Guid uuid, bool acceptKey, bool acceptPassword, string? correctPassword)
+        public E2ePanel(Guid uuid, bool acceptKey, bool acceptPassword, string? correctPassword, Guid? user = null)
         {
             _uuid = uuid;
             _acceptKey = acceptKey;
             _acceptPassword = acceptPassword;
             _correctPassword = correctPassword;
+            _user = user;
         }
 
         public Task<AppConfig> FetchRuntimeConfigAsync(CancellationToken cancellationToken = default) =>
@@ -360,7 +440,7 @@ public sealed class SftpEndToEndClientTests : IDisposable
             return Task.FromResult<SftpAuthResult?>(new SftpAuthResult
             {
                 Server = _uuid.ToString(),
-                User = username,
+                User = _user?.ToString() ?? username,
                 Permissions = ["*"],
             });
         }

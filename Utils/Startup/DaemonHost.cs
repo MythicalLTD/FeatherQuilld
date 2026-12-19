@@ -290,6 +290,13 @@ public sealed class DaemonHost
         builder.Services.AddHostedService<Utils.WebSpaces.WebSpaceScheduleHostedService>();
         builder.Services.AddSingleton(_ => new Utils.WebSpaces.WebSpaceUsageHistory());
         builder.Services.AddHostedService<Utils.WebSpaces.WebSpaceUsageSamplerHostedService>();
+        builder.Services.AddSingleton(sp =>
+            new Utils.WebSpaces.WebSpaceHealthMonitor(
+                sp.GetRequiredService<AppConfig>(),
+                sp.GetRequiredService<WebSpaceStore>(),
+                sp.GetRequiredService<Utils.Docker.WebSpaceRuntime>().InspectStateAsync,
+                sp.GetService<AppLogger>()));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<Utils.WebSpaces.WebSpaceHealthMonitor>());
         builder.Services.AddHostedService(sp =>
             new Utils.WebSpaces.WebSpaceMountHealthHostedService(
                 sp.GetRequiredService<WebSpaceStore>(),

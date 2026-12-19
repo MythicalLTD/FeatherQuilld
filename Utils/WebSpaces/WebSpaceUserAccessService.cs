@@ -4,12 +4,14 @@ using System.Collections.Concurrent;
 namespace FeatherQuilld.Utils.WebSpaces;
 
 /// <summary>
-/// Tracks live console permission overrides and revocation cutoffs for WebSpace users.
+/// Tracks live console permission overrides and revocation cutoffs for WebSpace users,
+/// and ends their SFTP/FTP sessions when their access changes.
 /// Panel calls deauthorize / push-permissions after subuser CRUD.
 /// </summary>
 public sealed class WebSpaceUserAccessService
 {
     private readonly ConcurrentDictionary<string, AccessState> _states = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly IEventBus _events;
 
     public WebSpaceUserAccessService(IEventBus? events = null)
@@ -19,6 +21,29 @@ public sealed class WebSpaceUserAccessService
 
     private static string Key(Guid userUuid, Guid webspaceUuid) =>
         $"{userUuid:D}:{webspaceUuid:D}";
+
+    /// <summary>
+    /// Token for a file session of the user on the WebSpace. It is cancelled when their
+    /// access changes: file permissions are fixed at login, so the session has to log in again.
+    /// </summary>
+    public CancellationToken GetSessionToken(Guid userUuid, Guid webspaceUuid) =>
+        _sessions.GetOrAdd(Key(userUuid, webspaceUuid), _ => new CancellationTokenSource()).Token;
+
+    /// <summary>
+    /// Same for a panel login result. Extra SFTP accounts are not panel users and get a token
+    /// that is never cancelled.
+    /// </summary>
+    public CancellationToken GetSessionToken(string? user, string? webspace) =>
+        Guid.TryParse(user, out var userUuid) && Guid.TryParse(webspace, out var webspaceUuid)
+            ? GetSessionToken(userUuid, webspaceUuid)
+            : CancellationToken.None;
+
+    private void EndSessions(string key)
+    {
+        if (!_sessions.TryRemove(key, out var cts))
+            return;
+        try { cts.Cancel(); } catch (AggregateException) { /* a session failed to close; the others still did */ }
+    }
 
     public void Deauthorize(Guid userUuid, IEnumerable<Guid> webspaceUuids)
     {
@@ -47,6 +72,7 @@ public sealed class WebSpaceUserAccessService
                             Revoked = true,
                             Permissions = Array.Empty<string>(),
                         });
+                    EndSessions(key);
                 }
             });
     }
@@ -79,6 +105,7 @@ public sealed class WebSpaceUserAccessService
                         Revoked = false,
                         RevokedAt = null,
                     });
+                EndSessions(key);
             });
 
     public bool IsJwtRevoked(Guid userUuid, Guid webspaceUuid, long jwtIatUnix)

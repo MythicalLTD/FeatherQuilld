@@ -55,13 +55,9 @@ public static class ConfigureOAuth
         AnsiConsole.WriteLine();
 
         var credentials = await RunDeviceAuthAsync(panelUrl, options, ct).ConfigureAwait(false);
-        var apiKey = string.IsNullOrWhiteSpace(credentials.PublicKey)
-            ? credentials.PrivateKey
-            : credentials.PublicKey;
-
-        var clientInfo = await AdminPanelClient.ValidateApiClientAsync(
-                panelUrl, credentials.PublicKey, options.AllowInsecure, ct)
-            .ConfigureAwait(false);
+        // The private key is the credential; panels since v1.6.0 reject the public key as a Bearer token.
+        using var panel = new AdminPanelClient(panelUrl, credentials.PrivateKey, options.AllowInsecure);
+        var clientInfo = await panel.ResolveApiClientAsync(credentials.PublicKey, ct).ConfigureAwait(false);
 
         ColoredConsole.WriteLine($"&a✓&r &7Authorized as &f{clientInfo.Username}&r");
         AnsiConsole.WriteLine();
@@ -72,7 +68,6 @@ public static class ConfigureOAuth
         if (string.IsNullOrWhiteSpace(oauthOptions.AcmeEmail) && !string.IsNullOrWhiteSpace(clientInfo.Email))
             oauthOptions = CloneOptions(options, Email: clientInfo.Email);
 
-        using var panel = new AdminPanelClient(panelUrl, apiKey, options.AllowInsecure);
         var (createRequest, tls) = await PromptWebNodeDetailsAsync(panel, nodeIp, oauthOptions, ct)
             .ConfigureAwait(false);
 
@@ -639,7 +634,16 @@ public static class ConfigureOAuth
         CancellationToken ct)
     {
         if (clientInfo.Id <= 0)
+        {
+            if (!keepOAuthKey)
+            {
+                ColoredConsole.WriteLine("&e!&r &7Could not find the temporary OAuth API key on the panel.&r");
+                ColoredConsole.WriteLine(
+                    "&8You can delete it in FeatherPanel → Account → API keys.&r");
+                AnsiConsole.WriteLine();
+            }
             return;
+        }
 
         var revoke = !keepOAuthKey;
         if (!keepOAuthKey && ConfigureWizard.IsInteractive)

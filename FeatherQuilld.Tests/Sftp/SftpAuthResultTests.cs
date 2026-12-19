@@ -5,9 +5,15 @@ namespace FeatherQuilld.Tests.Sftp;
 public class SftpAuthResultTests
 {
     [Fact]
-    public void IsReadOnly_EmptyPermissions_IsWritable()
+    public void IsReadOnly_EmptyPermissions_IsReadOnly()
     {
-        Assert.False(new SftpAuthResult().IsReadOnly);
+        Assert.True(new SftpAuthResult().IsReadOnly);
+    }
+
+    [Fact]
+    public void IsReadOnly_ConsoleAccess_IsReadOnly()
+    {
+        Assert.True(new SftpAuthResult { Permissions = ["file.read", "websocket.connect"] }.IsReadOnly);
     }
 
     [Fact]

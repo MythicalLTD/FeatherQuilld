@@ -43,6 +43,12 @@ public sealed class WebSpace
     public string? ContainerId { get; set; }
     public string Status { get; set; } = WebSpaceStatus.Installed;
     public string State { get; set; } = WebSpaceState.Stopped;
+    /// <summary>
+    /// State asked for by the last power action. <see cref="State"/> follows Docker, so only this
+    /// tells a crashed site from one that was stopped on purpose. Null = no power action yet.
+    /// </summary>
+    [JsonPropertyName("expected_state")]
+    public string? ExpectedState { get; set; }
     [JsonPropertyName("bandwidth_limit_bytes")]
     public long BandwidthLimitBytes { get; set; }
     [JsonPropertyName("bandwidth_used_bytes")]
