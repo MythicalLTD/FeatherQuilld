@@ -42,7 +42,7 @@
         <PackageReference Include="Scalar.AspNetCore" Version="2.16.20" />
         <PackageReference Include="SharpCompress" Version="0.50.4" />
         <PackageReference Include="Spectre.Console" Version="0.57.3-alpha.0.7" />
-        <PackageReference Include="YamlDotNet" Version="18.1.0" />
+        <PackageReference Include="YamlDotNet" Version="18.1.2" />
     </ItemGroup>
 
 </Project>
